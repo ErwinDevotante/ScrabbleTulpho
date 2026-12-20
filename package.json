@@ -1,0 +1,35 @@
+{
+  "name": "scrabble-lan",
+  "version": "1.2.0",
+  "description": "Multi-device Scrabble (host board + phone tile racks), deployable on Cloudflare Workers",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "vite build --config client/vite.config.js && node scripts/build-cloudflare-assets.mjs",
+    "dev": "wrangler dev",
+    "deploy": "npm run build && wrangler deploy",
+    "start": "node server/index.js",
+    "fetch-dictionary": "node scripts/fetch-dictionary.mjs",
+    "test": "node --test",
+    "build-lookup": "node scripts/build-lookup.mjs"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "concurrently": "^9.1.2",
+    "postcss": "^8.4.49",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tailwindcss": "^3.4.17",
+    "vite": "^6.0.7",
+    "wrangler": "^4.14.0"
+  }
+}
