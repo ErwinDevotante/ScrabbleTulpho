@@ -1,4 +1,6 @@
 // Synthesized foley via Web Audio — no audio files. Runs on the Host browser.
+import { TILE_STEP_MS, TILE_LAND_MS } from '../camera.js';
+
 class AudioEngineImpl {
   constructor() {
     this.ctx = null;
@@ -51,7 +53,8 @@ class AudioEngineImpl {
     o.type = 'triangle'; o.frequency.setValueAtTime(520 * pitch, t); o.frequency.exponentialRampToValueAtTime(260 * pitch, t + 0.08);
     this.env(o, t, 0.002, 0.35, 0.09); o.start(t); o.stop(t + 0.12);
   }
-  clacks(count = 3) { for (let i = 0; i < count; i++) this.clack(i * 0.09 + Math.random() * 0.02, 0.9 + Math.random() * 0.25); }
+  /** One clack per tile, timed to the tiles landing on screen. */
+  clacks(count = 3) { for (let i = 0; i < count; i++) this.clack((i * TILE_STEP_MS + TILE_LAND_MS) / 1000, 0.9 + Math.random() * 0.25); }
   /** Cloth bag rattle: many soft bursts through a lowpass. */
   bag() {
     if (!this.ctx) return;

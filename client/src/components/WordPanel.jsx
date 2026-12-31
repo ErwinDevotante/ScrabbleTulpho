@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { fetchLookup } from '../lookupClient.js';
+import Icon from '../icons.jsx';
 import ScoreBreakdown from './ScoreBreakdown.jsx';
 
 const SHOW = 3; // senses shown per part of speech before "show more"
 
 function Badge({ status, hasEntries }) {
-  if (status === 'valid-defined') return <span className="wp-badge ok">✓ Valid word · definition available</span>;
-  if (status === 'valid-undefined') return <span className="wp-badge ok2">✓ Valid word · no definition in the offline dictionary</span>;
-  return <span className="wp-badge bad">✗ Not a valid Scrabble word{hasEntries ? ' (dictionary entry only)' : ''}</span>;
+  if (status === 'valid-defined') return <span className="wp-badge ok">Valid word</span>;
+  if (status === 'valid-undefined') return <span className="wp-badge ok2">Valid word, no definition found</span>;
+  return <span className="wp-badge bad">Not a valid word{hasEntries ? ' (dictionary entry only)' : ''}</span>;
 }
 
 function Entry({ word, onPick }) {
@@ -30,6 +31,7 @@ function Entry({ word, onPick }) {
         {res.pronunciation && <span className="muted font-mono" title="Approximate IPA (CMU Pronouncing Dictionary)">/{res.pronunciation}/</span>}
       </div>
       <div className="mt-1"><Badge status={res.status} hasEntries={res.entries.length > 0} /></div>
+      {res.lexDef && <div className="text-sm mt-2" data-lexdef><span className="text-sm accent font-semibold">Word list</span><br />{res.lexDef}</div>}
       {res.inflectionOf && res.entries.length > 0 && (
         <div className="text-sm muted mt-2">Inflected form of <button className="underline accent" onClick={() => onPick?.(res.inflectionOf)}>{res.inflectionOf}</button></div>
       )}
@@ -38,7 +40,7 @@ function Entry({ word, onPick }) {
         const senses = open ? e.senses : e.senses.slice(0, SHOW);
         return (
           <div key={e.pos} className="mt-2">
-            {e.partOfSpeech && <div className="text-xs uppercase tracking-wider accent font-bold">{e.partOfSpeech}</div>}
+            {e.partOfSpeech && <div className="text-sm accent font-semibold">{e.partOfSpeech}</div>}
             <ol className="list-decimal pl-5 space-y-1">
               {senses.map((s, i) => (
                 <li key={i} className="text-sm">
@@ -52,8 +54,8 @@ function Entry({ word, onPick }) {
           </div>
         );
       })}
-      {res.source === 'custom' && <div className="text-xs muted mt-1">Custom entry (data/definitions.json)</div>}
-      {res.status === 'valid-undefined' && <div className="text-xs muted mt-2">Scrabble validity comes from the official word list, not from this dictionary.</div>}
+      {res.source === 'custom' && <div className="text-xs muted mt-1">Custom entry</div>}
+      {res.status === 'valid-undefined' && <div className="text-xs muted mt-2">Whether a word is valid comes from the game's word list, not from this dictionary.</div>}
       {res.status === 'invalid' && res.suggestions?.length > 0 && (
         <div className="mt-2 text-sm muted">Playable words starting {res.word.slice(0, 3)}: {res.suggestions.map((s) => <button key={s} className="underline accent mr-2" onClick={() => onPick?.(s)}>{s}</button>)}</div>
       )}
@@ -71,11 +73,11 @@ function Search({ initial = '' }) {
     <div>
       <form className="flex gap-2 mb-2" onSubmit={(e) => { e.preventDefault(); go(q); }}>
         <input ref={ref} value={q} onChange={(e) => setQ(e.target.value.replace(/[^a-zA-Z]/g, '').toUpperCase().slice(0, 30))}
-          className="flex-1 min-w-0 rounded-xl px-3 py-2 panel2 text-lg font-bold tracking-wider outline-none focus:ring-2 ring-amber-400"
+          className="field flex-1 min-w-0 text-lg font-bold tracking-wider !py-2"
           placeholder="Type a word…" aria-label="Word to look up" autoCapitalize="characters" autoCorrect="off" spellCheck="false" />
         <button className="btn btn-accent" type="submit" disabled={!q}>Look up</button>
       </form>
-      {word ? <Entry word={word} onPick={go} /> : <div className="muted text-sm">Search any English word — works offline and doesn't touch the board.</div>}
+      {word ? <Entry word={word} onPick={go} /> : <div className="muted text-sm">Check any word without touching the board.</div>}
     </div>
   );
 }
@@ -84,7 +86,7 @@ function Search({ initial = '' }) {
  * Word panel. `words` = [{dir, word, cells}] (from the board or a history entry). With no words it opens in
  * search mode. `entry` (a history entry) adds the score breakdown.
  */
-export default function WordPanel({ words = [], idx = 0, onIdx, entry, onClose, placement = 'bottom', className = '' }) {
+export default function WordPanel({ words = [], idx = 0, onIdx, entry, onClose, className = '' }) {
   const [tab, setTab] = useState(words.length ? 'word' : 'search');
   const [showScore, setShowScore] = useState(false);
   const bodyRef = useRef(null);
@@ -92,7 +94,7 @@ export default function WordPanel({ words = [], idx = 0, onIdx, entry, onClose, 
   useEffect(() => { setTab(words.length ? 'word' : 'search'); setShowScore(false); }, [words]);
   const cur = words[Math.min(idx, words.length - 1)];
   return (
-    <div className={`word-lookup panel rounded-2xl p-3 shadow-2xl ${placement === 'top' ? 'at-top' : ''} ${className}`} role="dialog" aria-label="Word lookup" onClick={(e) => e.stopPropagation()}>
+    <div className={`word-lookup panel rounded-xl p-3 shadow-2xl ${className}`} role="dialog" aria-label="Word lookup" onClick={(e) => e.stopPropagation()}>
       <div className="flex items-center gap-2 mb-2 shrink-0">
         <div className="flex gap-1 flex-wrap flex-1 min-w-0">
           {words.map((w, i) => (
@@ -101,16 +103,16 @@ export default function WordPanel({ words = [], idx = 0, onIdx, entry, onClose, 
               {w.dir === 'V' ? '↓' : '→'} {w.word.length > 12 ? `${w.word.slice(0, 11)}…` : w.word}
             </button>
           ))}
-          <button className={`btn px-2.5 py-1 text-sm ${tab === 'search' ? 'btn-accent' : ''}`} onClick={() => setTab('search')} aria-label="Search any word">🔍 Search</button>
+          <button className={`btn px-2.5 py-1 text-sm ${tab === 'search' ? 'btn-accent' : ''}`} onClick={() => setTab('search')} aria-label="Search any word"><Icon name="search" />Search</button>
         </div>
-        <button className="btn px-3 py-1" onClick={onClose} aria-label="Close word lookup">✕</button>
+        <button className="btn btn-icon" onClick={onClose} aria-label="Close word lookup"><Icon name="x" /></button>
       </div>
       <div className="wp-body" ref={bodyRef}>
-      {words.length > 1 && tab === 'word' && <div className="text-xs muted mb-1">{entry ? 'Words formed by this move' : 'This tile is part of two words'} — choose one to highlight it on the board.</div>}
+      {words.length > 1 && tab === 'word' && <div className="text-xs muted mb-1">{entry ? 'Words formed by this move' : 'This tile is part of two words'}. Choose one to highlight it on the board.</div>}
       {tab === 'word' && cur ? <Entry word={cur.word} /> : <Search />}
       {tab === 'word' && entry && (
         <div className="mt-3">
-          <button className="btn px-3 py-1 text-sm" onClick={() => setShowScore((v) => !v)} aria-expanded={showScore}>{showScore ? 'Hide' : 'Show'} score breakdown · {entry.score + (entry.bonus || 0)} pts</button>
+          <button className="btn px-3 py-1 text-sm" onClick={() => setShowScore((v) => !v)} aria-expanded={showScore}>{showScore ? 'Hide' : 'Show'} score breakdown: {entry.score + (entry.bonus || 0)} points</button>
           {showScore && <div className="mt-2"><ScoreBreakdown words={entry.words || []} bingoBonus={entry.bingoBonus || 0} bonus={entry.bonus || 0} total={(entry.score || 0) + (entry.bonus || 0)} /></div>}
         </div>
       )}

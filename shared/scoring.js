@@ -109,6 +109,7 @@ export function evaluateMove(board, placements) {
   if (first) {
     if (!placements.some((p) => p.r === CENTER.r && p.c === CENTER.c))
       return { ok: false, error: 'First word must cover the center star (H8).' };
+    if (placements.length < 2) return { ok: false, error: 'The first word needs at least 2 letters.' };
   } else {
     const touches = placements.some((p) =>
       [[-1, 0], [1, 0], [0, -1], [0, 1]].some(([x, y]) => inBounds(p.r + x, p.c + y) && board[p.r + x][p.c + y])
@@ -118,7 +119,7 @@ export function evaluateMove(board, placements) {
 
   const words = [];
   const main = wordAt(get, a.r, a.c, dr, dc);
-  if (main.length >= 2 || (first && main.length === 1)) words.push({ cells: main, isMain: true });
+  if (main.length >= 2) words.push({ cells: main, isMain: true });
   const [pr, pc] = dir === 'H' ? [1, 0] : [0, 1];
   for (const p of placements) {
     const cross = wordAt(get, p.r, p.c, pr, pc);

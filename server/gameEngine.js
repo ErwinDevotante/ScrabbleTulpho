@@ -8,6 +8,7 @@ import { evaluateMove } from '../shared/scoring.js';
 import { bestMove, chooseBotMove, chooseExchange } from './botAI.js';
 
 export const MAX_PLAYERS = 4;
+export const MAX_PLAYERS_LARGE = 6; // with the "six players" house rule
 export const DEFAULT_SETTINGS = {
   mode: 'strict',              // 'strict' | 'challenge'
   challengePenalty: 'double',  // 'double' (challenger loses next turn) | 'plus5'
@@ -21,6 +22,7 @@ export const DEFAULT_SETTINGS = {
   livePreview: true,
   spectators: true,
   dictionary: null,            // lexicon id (data/dictionaries/<id>.txt); null = server default
+  sixPlayers: false,           // house rule: seat up to 6 instead of 4
   houseWords: true,            // merge data/custom-words.txt on top of the lexicon
   tileInfo: 'full',            // 'hidden' | 'count' | 'full' — what players may see of the bag
 };
@@ -43,7 +45,7 @@ function sanitizeSettings(s, base = DEFAULT_SETTINGS) {
   out.overtimePenalty = num(s.overtimePenalty, 0, 100, out.overtimePenalty);
   if (typeof s.dictionary === 'string' && /^[a-z0-9-]{1,40}$/.test(s.dictionary)) out.dictionary = s.dictionary;
   if (['hidden', 'count', 'full'].includes(s.tileInfo)) out.tileInfo = s.tileInfo;
-  for (const k of ['openingDraw', 'revealUnseen', 'livePreview', 'spectators', 'houseWords'])
+  for (const k of ['openingDraw', 'revealUnseen', 'livePreview', 'spectators', 'houseWords', 'sixPlayers'])
     if (typeof s[k] === 'boolean') out[k] = s[k];
   return out;
 }
@@ -93,9 +95,15 @@ export class Game {
     };
   }
 
-  static fromJSON(obj, dict) {
+  /**
+   * Restore a saved game. `resume: true` keeps every clock, deadline and connection flag exactly as saved: Durable Objects
+   * hibernate after ~10 s of silence, so a reload is routine and must be invisible to the players. Without it (a server that
+   * was really down) the clocks restart and seats begin offline.
+   */
+  static fromJSON(obj, dict, { resume = false } = {}) {
     const g = new Game({ roomCode: obj.roomCode, dict });
     g.s = { ...g.s, ...obj, settings: sanitizeSettings(obj.settings) };
+    if (resume) return g;
     for (const p of g.s.players) { p.connected = false; delete p._drawing; }
     const t = now();
     g.s.turnStartedAt = t;
@@ -114,6 +122,9 @@ export class Game {
   get players() { return this.s.players; }
   player(id) { return this.s.players.find((p) => p.id === id) || null; }
   current() { return this.s.players[this.s.turnIndex] || null; }
+  get maxPlayers() { return this.s.settings.sixPlayers ? MAX_PLAYERS_LARGE : MAX_PLAYERS; }
+  /** Scoreless turns in a row that end the game: 6, or two full rounds at a big table (6 would be one round of passes). */
+  get scorelessLimit() { return this.s.players.length > MAX_PLAYERS ? this.s.players.length * 2 : 6; }
 
   uniqueName(name) {
     let base = String(name || '').replace(/[^\p{L}\p{N} _.'-]/gu, '').trim().slice(0, 16) || 'Player';
@@ -124,7 +135,7 @@ export class Game {
 
   addPlayer(name) {
     if (this.s.phase !== 'lobby') return { error: 'Game already started — ask the host to start a new game.' };
-    if (this.s.players.length >= MAX_PLAYERS) return { error: 'Room is full (4 players max).' };
+    if (this.s.players.length >= this.maxPlayers) return { error: `Room is full (${this.maxPlayers} players max).` };
     const p = {
       id: 'p_' + token(4), token: token(), name: this.uniqueName(name), isBot: false, botLevel: null,
       score: 0, rack: [], connected: true, clockMs: 0, skipNext: false, stats: newStats(), joinedAt: now(),
@@ -137,10 +148,11 @@ export class Game {
   /** Reclaim a disconnected human seat with its 4-digit recovery code (shown only to the host). Rotates the reconnect token. */
   reclaimSeat(name, code) {
     const want = String(name || '').trim().toLowerCase();
-    const p = this.s.players.find((x) => !x.isBot && x.name.toLowerCase() === want);
+    const p = this.s.players.find((x) => (!x.isBot || x.takenOver) && x.name.toLowerCase() === want);
     if (!p || !p.recoveryCode || String(code) !== p.recoveryCode) return { error: 'Name and recovery code do not match.' };
-    if (p.connected) return { error: 'That seat is still connected on another device. Ask the host to check it, or use that device.' };
+    if (p.connected && !p.takenOver) return { error: 'That seat is still connected on another device. Ask the host to check it, or use that device.' };
     p.token = token();
+    this.handBack(p);
     p.connected = true;
     if (this.current()?.id === p.id) this.settleHold();
     return { player: p };
@@ -148,7 +160,7 @@ export class Game {
 
   addBot(level = 'medium') {
     if (this.s.phase !== 'lobby') return { error: 'Bots can only be added in the lobby.' };
-    if (this.s.players.length >= MAX_PLAYERS) return { error: 'Room is full.' };
+    if (this.s.players.length >= this.maxPlayers) return { error: 'Room is full.' };
     if (!['easy', 'medium', 'hard'].includes(level)) level = 'medium';
     const used = new Set(this.s.players.map((p) => p.name));
     const base = BOT_NAMES.find((n) => !used.has(n)) || 'Bot';
@@ -162,7 +174,8 @@ export class Game {
 
   reconnect(id, tok) {
     const p = this.player(id);
-    if (!p || p.isBot || p.token !== tok) return null;
+    if (!p || (p.isBot && !p.takenOver) || p.token !== tok) return null;
+    this.handBack(p);
     p.connected = true;
     if (this.current()?.id === p.id) this.settleHold();
     return p;
@@ -199,8 +212,10 @@ export class Game {
 
   updateSettings(partial) {
     // Most rules lock once the game starts; cosmetic/visibility toggles can change any time.
-    if (this.s.phase === 'lobby') this.s.settings = sanitizeSettings({ ...this.s.settings, ...partial }, this.s.settings);
-    else {
+    if (this.s.phase === 'lobby') {
+      this.s.settings = sanitizeSettings({ ...this.s.settings, ...partial }, this.s.settings);
+      if (this.s.players.length > MAX_PLAYERS) this.s.settings.sixPlayers = true; // never strand seated players
+    } else {
       const live = {};
       for (const k of ['livePreview', 'spectators', 'revealUnseen', 'tileInfo']) if (k in partial) live[k] = partial[k];
       this.s.settings = sanitizeSettings({ ...this.s.settings, ...live }, this.s.settings);
@@ -211,7 +226,8 @@ export class Game {
   kick(id) {
     const idx = this.s.players.findIndex((p) => p.id === id);
     if (idx < 0) return { error: 'No such player.' };
-    if (this.s.phase === 'lobby') { this.s.players.splice(idx, 1); return { ok: true }; }
+    // Once the game is over the result is final: removing someone must not re-score it.
+    if (['lobby', 'ended'].includes(this.s.phase)) { this.s.players.splice(idx, 1); return { ok: true }; }
     const wasDrawing = this.s.phase === 'draw';
     if (this.s.pending && this.s.pending.playerId === id) this.revertPending();
     const p = this.s.players[idx];
@@ -235,9 +251,9 @@ export class Game {
     if (this.s.phase === 'ended') return { ok: true };
     if (idx < this.s.turnIndex) this.s.turnIndex--;
     if (wasCurrent) {
-      this.s.turnIndex = this.s.turnIndex % this.s.players.length;
-      this.s.phase = 'playing';
-      this.startTurn();
+      // step back one seat so advance() lands on the next player and honours a pending lost turn
+      this.s.turnIndex = (idx - 1 + this.s.players.length) % this.s.players.length;
+      this.advance();
     }
     return { ok: true };
   }
@@ -248,7 +264,14 @@ export class Game {
     p.isBot = true;
     p.botLevel = ['easy', 'medium', 'hard'].includes(level) ? level : 'medium';
     p.connected = true;
+    p.takenOver = true; // the human can still come back with their token or recovery code
     return { ok: true };
+  }
+
+  /** A human returns to a seat a bot was minding. */
+  handBack(p) {
+    if (!p.takenOver) return;
+    p.isBot = false; p.botLevel = null; p.takenOver = false;
   }
 
   // ───────────────────────────── start / opening draw ─────────────────────────────
@@ -270,7 +293,7 @@ export class Game {
 
   startDraw(eligible = this.s.players.map((p) => p.id), round = 1, prevRounds = []) {
     this.s.phase = 'draw';
-    this.s.draw = { round, eligible, results: {}, complete: false, rounds: prevRounds, message: round > 1 ? 'Tie! Tied players draw again.' : '' };
+    this.s.draw = { startedAt: now(), round, eligible, results: {}, complete: false, rounds: prevRounds, message: round > 1 ? 'Tie! Tied players draw again.' : '' };
   }
 
   drawOpening(id) {
@@ -382,19 +405,26 @@ export class Game {
   snapshot() {
     const s = this.s;
     s.snapshots.push(JSON.stringify({
-      board: s.board, bag: s.bag, turnIndex: s.turnIndex, history: s.history, scorelessStreak: s.scorelessStreak,
+      board: s.board, bag: s.bag, turnIndex: s.turnIndex, historyLen: s.history.length, scorelessStreak: s.scorelessStreak,
       lastMove: s.lastMove, moveCounter: s.moveCounter,
       players: s.players.map((p) => ({ id: p.id, score: p.score, rack: p.rack, clockMs: p.clockMs, skipNext: p.skipNext, stats: p.stats })),
     }));
     if (s.snapshots.length > 30) s.snapshots.shift();
   }
 
+  /** Undo the last turn. Bot turns after it are undone too, otherwise the bot would simply replay a second later. */
   undo() {
-    const raw = this.s.snapshots.pop();
+    let raw = this.s.snapshots.pop();
     if (!raw) return { error: 'Nothing to undo.' };
-    const snap = JSON.parse(raw);
+    let snap = JSON.parse(raw);
+    const human = this.s.players.some((p) => !p.isBot);
+    while (human && this.s.snapshots.length && this.s.players[snap.turnIndex]?.isBot) {
+      raw = this.s.snapshots.pop();
+      snap = JSON.parse(raw);
+    }
     Object.assign(this.s, {
-      board: snap.board, bag: snap.bag, turnIndex: snap.turnIndex, history: snap.history,
+      board: snap.board, bag: snap.bag, turnIndex: snap.turnIndex,
+      history: snap.history || this.s.history.slice(0, snap.historyLen),
       scorelessStreak: snap.scorelessStreak, lastMove: snap.lastMove, moveCounter: snap.moveCounter,
       pending: null, end: null, phase: 'playing',
     });
@@ -404,6 +434,7 @@ export class Game {
     }
     if (this.s.turnIndex >= this.s.players.length) this.s.turnIndex = 0;
     this.startTurn();
+    if (this.s.paused) this.s.pausedAt = now();
     this.fx('undo', {});
     return { ok: true };
   }
@@ -416,10 +447,8 @@ export class Game {
     return null;
   }
 
-  play(id, rawPlacements) {
-    const err = this.canAct(id);
-    if (err) return { error: err };
-    const p = this.current();
+  /** Turn raw client input into placements backed by real rack tiles. -> { placements, used } | { error } */
+  parsePlacements(p, rawPlacements) {
     if (!Array.isArray(rawPlacements) || !rawPlacements.length) return { error: 'Place some tiles first.' };
     const used = new Set();
     const placements = [];
@@ -436,6 +465,28 @@ export class Game {
       if (!/^[A-Z]$/.test(letter)) return { error: 'Choose a letter for your blank.' };
       placements.push({ r: rp.r | 0, c: rp.c | 0, letter, value: blank ? 0 : tile.value, blank, tileId: tile.id });
     }
+    return { placements, used };
+  }
+
+  /** Live validity for the phone preview (Strict mode only: in Challenge mode it would give bluffs away). */
+  checkPlay(id, rawPlacements) {
+    if (this.s.settings.mode !== 'strict' || !this.s.settings.livePreview) return { error: 'Live checking is off.' };
+    const err = this.canAct(id);
+    if (err) return { error: err };
+    const parsed = this.parsePlacements(this.current(), rawPlacements);
+    if (parsed.error) return parsed;
+    const ev = evaluateMove(this.s.board, parsed.placements);
+    if (!ev.ok) return { error: ev.error };
+    return { ok: true, invalid: [...new Set(ev.words.map((w) => w.word).filter((w) => !this.dict.has(w)))] };
+  }
+
+  play(id, rawPlacements) {
+    const err = this.canAct(id);
+    if (err) return { error: err };
+    const p = this.current();
+    const parsed = this.parsePlacements(p, rawPlacements);
+    if (parsed.error) return parsed;
+    const { placements, used } = parsed;
     const ev = evaluateMove(this.s.board, placements);
     if (!ev.ok) return { error: ev.error };
     const invalid = ev.words.map((w) => w.word).filter((w) => !this.dict.has(w));
@@ -550,7 +601,7 @@ export class Game {
     const pd = this.s.pending;
     if (this.s.phase !== 'challenge' || !pd || id === pd.playerId) return { error: 'Nothing to accept.' };
     if (!pd.accepted.includes(id)) pd.accepted.push(id);
-    const others = this.s.players.filter((p) => p.id !== pd.playerId && !p.isBot && p.connected);
+    const others = this.s.players.filter((p) => p.id !== pd.playerId && (p.isBot || p.connected));
     if (others.every((p) => pd.accepted.includes(p.id))) this.finalizePlay(pd);
     return { ok: true };
   }
@@ -608,7 +659,7 @@ export class Game {
   advance() {
     const n = this.s.players.length;
     for (let guard = 0; guard < n + 1; guard++) {
-      if (this.s.scorelessStreak >= 6) { this.endGame('scoreless', null); return; }
+      if (this.s.scorelessStreak >= this.scorelessLimit) { this.endGame('scoreless', null); return; }
       this.s.turnIndex = (this.s.turnIndex + 1) % n;
       const p = this.current();
       if (!p.skipNext) break;
@@ -695,7 +746,8 @@ export class Game {
       this.player(x.id).score = x.final;
     }
     st.sort((a, b) => b.final - a.final || b.pre - a.pre);
-    this.s.end = { reason, outPlayerId, standings: st, winnerId: st[0]?.id, endedAt: now(), awards: null };
+    const winnerIds = st.filter((x) => x.final === st[0].final && x.pre === st[0].pre).map((x) => x.id); // >1 = a true tie
+    this.s.end = { reason, scorelessLimit: this.scorelessLimit, outPlayerId, standings: st, winnerId: st[0]?.id, winnerIds, endedAt: now(), awards: null };
     this.s.end.awards = this.computeAwards();
     this.s.end.matchHistory = this.s.history.map(lightEntry);
     this.fx('gameOver', { winnerId: st[0]?.id });
@@ -732,6 +784,14 @@ export class Game {
     };
   }
 
+  /** Same players and rules, straight into a new game. */
+  rematch() {
+    if (this.s.phase !== 'ended') return { error: 'Finish this game first.' };
+    if (this.s.players.length < 2) return { error: 'Need at least 2 players for a rematch.' };
+    this.resetToLobby();
+    return this.start();
+  }
+
   resetToLobby() {
     Object.assign(this.s, {
       phase: 'lobby', bag: [], board: emptyBoard(), history: [], pending: null, end: null, draw: null,
@@ -762,16 +822,19 @@ export class Game {
       serverNow: now(),
       players: s.players.map((p) => ({
         id: p.id, name: p.name, isBot: p.isBot, botLevel: p.botLevel, score: p.score, rackCount: p.rack.length,
-        connected: p.isBot || p.connected, clockMs: s.settings.timer === 'chess' && s.phase !== 'lobby' ? this.clockFor(p) : null,
+        connected: p.isBot || p.connected, takenOver: !!p.takenOver, clockMs: s.settings.timer === 'chess' && s.phase !== 'lobby' ? this.clockFor(p) : null,
         skipNext: p.skipNext,
       })),
       turnIndex: s.turnIndex,
       currentPlayerId: ['playing', 'challenge'].includes(s.phase) ? cur?.id : null,
       board: s.board.map((row) => row.map((t) => (t ? { letter: t.letter, value: t.value, blank: t.blank, n: t.n } : null))),
-      bagCount: s.bag.length,
+      bagCount: s.settings.tileInfo === 'hidden' ? null : s.bag.length,
+      canExchange: s.bag.length >= RACK_SIZE,
       lastMove: s.lastMove,
       history: s.history.slice(-80),
       scorelessStreak: s.scorelessStreak,
+      scorelessLimit: this.scorelessLimit,
+      maxPlayers: this.maxPlayers,
       paused: s.paused,
       turnDeadline: s.turnDeadline,
       turnStartedAt: s.turnStartedAt,

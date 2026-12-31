@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.4.1
+
+* The game is now called just **Scrabble**. The Worker name, storage keys and Android package id are unchanged, so rooms, seats and settings carry over.
+
+## 1.4.0
+
+* Lobby switch **Up to 6 players** (off by default). With 5 or 6 players, two full scoreless rounds end the game instead of 6 turns.
+
+## 1.3.0 — Reliability, new look, 3D board
+
+### Fixed (server)
+* Rooms no longer disappear when nobody joins for ~10 s. The Durable Object hibernated and deleted "empty" rooms on waking.
+* Turn timers, chess clocks and challenge windows survive hibernation. Before, every wake-up reset them, so turn timers never expired and thinking time was not charged.
+* Bots can play on imported dictionaries. Imports are now compiled to the same binary format as built-in ones, and keep their definitions at any size.
+* Game results no longer change if a player is kicked after the end; a kick mid-game respects a pending lost turn.
+* The opening draw no longer waits forever for an absent player (auto-draw after 20 s).
+* A dropped reply can no longer make the host page abandon a live game and create a new room.
+* "Allow mirrors: off" disconnects existing mirrors. "Tile tracker: hidden" no longer sends the bag count to phones.
+* The opening move needs two tiles in Challenge mode too, as the rules say.
+* One failed asset fetch can no longer leave every word "invalid" until a restart.
+* Word lists and definitions are not publicly downloadable (`/data/*` returns 404).
+
+### Fixed (screens)
+* Phone theme buttons threw an error; header buttons did nothing in the lobby, draw and results screens.
+* Your score was cut out of the phone header; landscape and desktop had giant rack tiles and a tiny board; the host board was unusable upright; the zoom control covered squares; results buttons were clipped on phones.
+* Ties name everyone who tied.
+
+### New
+* Redesigned interface with four themes (Baize, Walnut, Midnight, High contrast).
+* 3D board for the host and mirrors (loads only when switched on; falls back to flat without WebGL).
+* Action camera: follows each tile as it lands, frames the word, pulls back. Tiles being arranged appear face down.
+* Live valid/invalid marks while building a word (Strict mode with live preview).
+* Keyboard play, rematch, copy/share invite link, keep-awake and full screen on the host, optional "my turn" chime, leave room.
+* Undo returns to the last human turn. A player whose seat was given to a bot can take it back.
+* Challenge windows close as soon as everyone, bots included, has accepted.
+
 ## 1.2.0 — Multi-dictionary, interactive board, tabletop UI
 
 **CSW status: not integrated.** Collins hosts were blocked by the build sandbox, no licensed copy was available, and CSW is proprietary,

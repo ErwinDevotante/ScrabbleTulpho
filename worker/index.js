@@ -75,13 +75,18 @@ export default {
         method: 'POST',
         headers: {
           'content-type': request.headers.get('content-type') || 'application/json',
+          'x-dict-name': request.headers.get('x-dict-name') || '',
           'x-room': request.headers.get('x-room') || '',
           'x-host-token': request.headers.get('x-host-token') || '',
         },
+        // name travels in a header so the word list can be streamed as plain text
         body: request.body,
       });
       return hubStub(env).fetch(fwd);
     }
+
+    // Word lists and definitions are only for the Worker itself: do not serve (possibly licensed) dictionaries publicly.
+    if (url.pathname.startsWith('/data/')) return new Response('Not found', { status: 404 });
 
     // Static assets (Vite React SPA)
     return env.ASSETS.fetch(request);

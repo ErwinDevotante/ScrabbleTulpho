@@ -77,7 +77,7 @@ public class GameActivity extends Activity {
         s.setSupportZoom(false);
         s.setBuiltInZoomControls(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setUserAgentString(s.getUserAgentString() + " ScrabbleLAN-Android/1.0");
+        s.setUserAgentString(s.getUserAgentString() + " Scrabble-Android/1.0");
         web.setBackgroundColor(Color.parseColor("#0B1020"));
         web.addJavascriptInterface(new NativeBridge(this), "ScrabbleNative");
         web.setWebChromeClient(new WebChromeClient());

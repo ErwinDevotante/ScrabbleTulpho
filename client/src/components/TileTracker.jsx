@@ -13,7 +13,7 @@ export default function TileTracker({ state, rack = [] }) {
   const total = letters.reduce((n, l) => n + (rem[l] || 0), 0);
   return (
     <div>
-      <div className="text-sm muted mb-2">{total} unseen (bag {state.bagCount} + opponents' racks)</div>
+      <div className="text-sm muted mb-2">{total} tiles: {state.bagCount} in the bag, the rest on racks</div>
       <div className="grid grid-cols-9 gap-1" data-tracker>
         {letters.map((l) => (
           <div key={l} className={`panel2 rounded-lg text-center py-1 ${rem[l] ? '' : 'opacity-30'}`}>

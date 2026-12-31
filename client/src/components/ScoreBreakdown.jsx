@@ -32,7 +32,7 @@ export default function ScoreBreakdown({ words = [], bingoBonus = 0, bonus = 0, 
           </div>
         );
       })}
-      {bingoBonus > 0 && <div className="flex justify-between px-1"><span>🎯 Bingo bonus (all 7 tiles)</span><b>+{bingoBonus}</b></div>}
+      {bingoBonus > 0 && <div className="flex justify-between px-1"><span>All 7 tiles bonus</span><b>+{bingoBonus}</b></div>}
       {bonus > 0 && <div className="flex justify-between px-1"><span>Failed-challenge bonus</span><b>+{bonus}</b></div>}
       <div className="flex justify-between px-1 pt-1 border-t border-white/10 text-base"><span>Total</span><b className="accent tabular-nums">{total ?? sum}</b></div>
     </div>

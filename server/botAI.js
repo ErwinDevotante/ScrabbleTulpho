@@ -168,8 +168,8 @@ export function bestMove(board, rack, dict, opts) {
 /** Choose a move according to difficulty. Returns move or null. */
 export function chooseBotMove(board, rack, dict, level = 'medium') {
   const moves = generateMoves(board, rack, dict, {
-    timeLimitMs: level === 'hard' ? 4000 : 2000,
-    maxSteps: level === 'hard' ? 220000 : 120000,
+    timeLimitMs: 4000,
+    maxSteps: 1500000, // Workers freeze Date.now() while computing, so this step cap is the real limit
   });
   if (!moves.length) return null;
   if (level === 'hard') return moves[0];

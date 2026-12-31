@@ -19,7 +19,7 @@ export default function HouseManager({ enabled }) {
   const del = async (x) => { const r = await emit('host:house', { op: 'remove', word: x }); setMsg(r.error || `Removed ${x}`); if (r.words) setWords(r.words); };
   return (
     <div data-house-manager>
-      <h3 className="font-bold mb-1">House dictionary <span className="muted text-xs font-normal">({words.length}{enabled ? '' : ' · currently OFF in lobby settings'})</span></h3>
+      <h3 className="font-bold mb-1">House words <span className="muted text-xs font-normal">({words.length}{enabled ? '' : ', switched off in the lobby'})</span></h3>
       <form className="flex gap-1.5 mb-2" onSubmit={add}>
         <input className="panel2 rounded-lg px-2 py-1 w-24 uppercase" placeholder="WORD" maxLength={15} value={w} onChange={(e) => setW(e.target.value.replace(/[^a-z]/gi, ''))} aria-label="House word" />
         <input className="panel2 rounded-lg px-2 py-1 flex-1 min-w-0" placeholder="definition (optional)" maxLength={200} value={d} onChange={(e) => setD(e.target.value)} aria-label="House word definition" />
@@ -29,7 +29,7 @@ export default function HouseManager({ enabled }) {
         {words.map((x) => (
           <div key={x.word} className="panel2 rounded-lg px-2 py-1 flex items-center gap-2 text-sm">
             <b className="font-mono">{x.word}</b><span className="muted truncate flex-1">{x.definition}</span>
-            <button className="text-rose-300" aria-label={`Remove ${x.word}`} onClick={() => del(x.word)}>✕</button>
+            <button className="bad" aria-label={`Remove ${x.word}`} onClick={() => del(x.word)}>Remove</button>
           </div>
         ))}
         {!words.length && <div className="muted text-sm">No house words yet.</div>}

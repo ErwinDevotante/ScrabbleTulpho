@@ -375,7 +375,7 @@ for (const r of rooms.values()) scheduleAutomation(r);
 server.listen(PORT, HOST, () => {
   const ip = getBestLanIp();
   const line = '─'.repeat(62);
-  console.log(`\n  ${line}\n  🎲  SCRABBLE LAN is running\n  ${line}`);
+  console.log(`\n  ${line}\n  🎲  SCRABBLE is running\n  ${line}`);
   console.log(`  Host board (this laptop): http://localhost:${PORT}/host`);
   console.log(`  Host board (LAN / TV):    http://${ip}:${PORT}/host`);
   console.log(`  Phones join at:           http://${ip}:${PORT}/join`);

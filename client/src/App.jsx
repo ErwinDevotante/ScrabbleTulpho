@@ -1,20 +1,23 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { applyTheme, getTheme } from './theme.js';
 import HostView from './components/HostView.jsx';
 import PlayerView from './components/PlayerView.jsx';
+import { Logo } from './components/TileWord.jsx';
 
 export default function App() {
+  useEffect(() => { applyTheme(getTheme()); }, []);
   const path = window.location.pathname;
   if (path.startsWith('/host')) return <HostView />;
   if (path.startsWith('/spectate')) return <HostView spectator />;
   if (path.startsWith('/play') || path.startsWith('/join')) return <PlayerView />;
   return (
-    <div className="h-dvh-lock flex flex-col items-center justify-center gap-6 p-6 text-center">
-      <h1 className="text-5xl font-black tracking-tight">SCRABBLE <span className="accent">LAN</span></h1>
-      <p className="muted max-w-md">Run the board on this laptop or TV. Players join on their phones over the same Wi-Fi.</p>
-      <div className="flex gap-4">
-        <a className="btn btn-accent text-lg px-6 py-3" href="/host">Open Host Board</a>
-        <a className="btn text-lg px-6 py-3" href="/join">Join as Player</a>
+    <main className="h-dvh-lock table-top flex flex-col items-center justify-center gap-6 p-6 text-center">
+      <Logo />
+      <p className="max-w-md text-lg">One shared board on a laptop, tablet or TV. Everyone else keeps their tiles on their own phone.</p>
+      <div className="flex flex-wrap justify-center gap-4">
+        <a className="btn btn-accent text-lg px-6 py-3" href="/host">Host a game</a>
+        <a className="btn text-lg px-6 py-3" href="/join">Join with a code</a>
       </div>
-    </div>
+    </main>
   );
 }

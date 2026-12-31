@@ -1,6 +1,6 @@
-# Scrabble LAN
+# Scrabble
 
-This is a Scrabble game for one room, in the style of Jackbox. A laptop runs the server and shows the shared board, and you can mirror that board to a TV or an Android tablet. Two to four players use their phones as private tile racks, over the same Wi-Fi. After `npm install`, the game runs fully offline.
+This is a Scrabble game for one room, in the style of Jackbox. A laptop runs the server and shows the shared board, and you can mirror that board to a TV or an Android tablet. Two to four players (or up to six, with a lobby switch) use their phones as private tile racks, over the same Wi-Fi. After `npm install`, the game runs fully offline.
 
 ```
 Laptop ── node server (port 3000) ──► /host       shared board + host controls
@@ -10,35 +10,29 @@ Laptop ── node server (port 3000) ──► /host       shared board + host 
 
 ## Quick start
 
-Install **Node.js 18 or newer**, then run:
+Deploy it with `DEPLOY-CLOUDFLARE.md`, or run the same Worker on your own machine (Node.js 22.19 or newer):
 
 ```bash
 npm install
-npm run build && npm start
+npm start          # builds, then serves http://localhost:3000 and your LAN address
 ```
 
-1. On the laptop, open **http://localhost:3000/host**. A room and its QR codes appear.
-2. Players scan **"Scan to join"** with the phone camera, or with the Android app, and enter a name.
-3. Optional: scan **"Mirror the board"** with the Android app on a tablet or TV box, or open that URL in a smart-TV browser.
-4. Add bots if you like, choose the rules, and press **Start game**.
+1. Open `/host` on the shared screen. A room code and QR codes appear.
+2. Players scan **Scan to play** or enter the code at `/join`.
+3. Optional: open the mirror link on a TV or tablet.
+4. Add bots, choose the rules, and press **Start game**.
 
-The terminal prints the Host URL, the Join URL and a firewall hint:
+When playing over your own Wi-Fi, open the host page by its LAN address (not `localhost`), so the QR codes work on phones.
+`server/index.js` is the older Socket.IO server. It is kept for its tests; the current client talks to the Worker.
 
-* **Windows:** when the "Windows Defender Firewall" prompt appears, allow Node.js on **Private networks**.
-* **macOS:** click **Allow** for incoming connections to `node`.
+### Shared screen
+* **3D** switches between the flat and 3D board. In 3D: drag to turn, scroll or pinch to zoom, double-click to reset.
+* The **camera** button turns the action camera on or off. It also respects the system "reduce motion" setting.
 
-If the laptop has several network adapters (VPN, WSL, Docker), choose the Wi-Fi address in the **Network adapter** dropdown in the lobby. You can also force one with `HOST_IP=192.168.1.20 npm start`.
+### Keyboard (player screen)
+Letters place tiles (Shift uses a blank), arrows move, Space turns the direction, Backspace undoes, Esc recalls, Enter plays.
 
-**Development** (hot reload): `npm run dev`. The client runs on :5173 and proxies to the server on :3000. Phones can use `http://<LAN-IP>:5173/join`.
-
-| Env var | Default | Purpose |
-|---|---|---|
-| `PORT` | 3000 | Server port |
-| `BIND` | 0.0.0.0 | Bind address |
-| `HOST_IP` | auto | Override the detected LAN IP printed in QR codes |
-| `BOT_DELAY_MS` | random 1.4–2.8 s | Fixed bot "thinking" delay (handy for testing) |
-
-## Android app (`android/`, prebuilt `ScrabbleLAN.apk`)
+## Android app (`android/`)
 
 The app is a small QR-scanner shell around the web client, so the laptop must still run the server.
 
@@ -47,7 +41,7 @@ The app is a small QR-scanner shell around the web client, so the laptop must st
 * **Android TV / no camera:** type the laptop address (`192.168.x.x:3000`) and the room code, then choose **Mirror board** or **Join as player**.
 * **Reopen last game:** this button sends you straight back to your saved seat.
 
-**To install:** copy `ScrabbleLAN.apk` to the device, open it, and allow "Install unknown apps" for your file manager when Android asks. The prebuilt APK can be installed as supplied. For your own release builds, configure signing through the `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` environment variables. Do not commit or share your private keystore; this project ZIP intentionally excludes signing keys. Builds without these variables produce an unsigned release APK.
+**To install:** build the APK (below), copy it to the device, open it, and allow "Install unknown apps" for your file manager when Android asks. An app built before the rename keeps its old name until you rebuild it. For your own release builds, configure signing through the `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` environment variables. Do not commit or share your private keystore; this project ZIP intentionally excludes signing keys. Builds without these variables produce an unsigned release APK.
 
 **To rebuild:** use Android Studio (open `android/`), or run this:
 
@@ -70,14 +64,9 @@ Dictionary data sets are kept **separate on purpose**:
 | `data/lookup/lookup.json.gz` | Offline definitions: **WordNet 3.0** + **CMU Pronouncing Dictionary** (approximate IPA). | **Never** |
 | `*.defs.json`, house definitions | Fallback definitions used by `/api/lookup` only when WordNet has no entry. | Never |
 
-### Collins Scrabble Words (CSW) — not bundled
-CSW is proprietary (HarperCollins). **This build does not contain CSW**: it could not be fetched (the build sandbox blocked
-the Collins hosts and no licensed copy was available) and unofficial mirrors were deliberately not used. To add it:
-
-1. Obtain a licensed `CSW24.txt` (plain list, or Zyzzyva export `WORD<tab>definition`).
-2. `npm run fetch-dictionary -- CSW24.txt --name CSW24` (or Lobby → **Import dictionary** while hosting).
-3. The importer uppercases, keeps A–Z words of 2–15 letters, de-duplicates, writes `data/dictionaries/csw24.txt` (+ `.defs.json`),
-   and it becomes the default lexicon (newest `csw*` wins). No restart needed; pick it in the Lobby **Dictionary** selector.
+### Collins Scrabble Words 2024
+`data/dictionaries/csw24.txt` was supplied by the project owner and is the default dictionary. Collins word lists are proprietary:
+keep the repository private unless you have the rights to share the list. Delete the two `csw24.*` files to fall back to ENABLE1.
 
 ### Multiple dictionaries, house words
 * Lobby → **Dictionary** lists every lexicon as `Name (N words)`; switch before the match starts. **Import dictionary** (host-only, token-checked
@@ -104,7 +93,7 @@ and the "Best moves you missed" analysis. Definitions are loaded once at server 
 * **🔍 Search** (host sidebar / phone header / the Search tab in the panel): look up any word without the board.
   Plurals and regular verb forms resolve to their base word ("Inflected form of CAT").
 * Result badges: **✓ Valid word · definition available**, **✓ Valid word · no definition in the offline dictionary**
-  (still fully valid), **✗ Not a valid Scrabble word** (a dictionary entry may still be shown, labelled as such).
+  (still fully valid), **✗ Not a valid word** (a dictionary entry may still be shown, labelled as such).
 
 ## Board, controls and themes
 * **Zoom/pan** (phone, host, spectator): pinch, double-tap (1.0x ⇄ 2.2x), Ctrl+wheel / trackpad pinch, drag to pan, −/1.0x/+ pill. Range 1.0–3.2x; resets after you play.
@@ -116,6 +105,7 @@ and the "Best moves you missed" analysis. Definitions are loaded once at server 
 
 ## Rules implemented
 
+* **Up to 6 players** (optional, off by default): a house rule using the standard 100 tiles. Set it in the lobby before starting.
 * Standard 15×15 premium layout with the centre star at H8 (a double-word square), and the standard 100-tile English bag.
 * **Opening draw** (optional): each phone taps the bag. The tile closest to A goes first, a blank beats A, ties redraw, and the tiles go back into the bag.
 * **First move** covers H8 with at least 2 tiles. Every move must be one unbroken row or column that connects to the board.
@@ -125,7 +115,7 @@ and the "Best moves you missed" analysis. Definitions are loaded once at server 
   * A **successful** challenge (some word is invalid) returns the tiles and forfeits the turn.
   * A **failed** challenge applies the lobby penalty: either the challenger loses their next turn, or the player gets +5.
 * **Timers:** off, a per-turn countdown (60–180 s, auto-pass on timeout), or a chess clock (10–30 min per player, −10 points per started overtime minute).
-* **End of game:** a player goes out with the bag empty, or there are 6 scoreless turns in a row. Each player loses the value of their unplayed tiles, and a player who went out gains the opponents' totals. Ties go to the higher score before adjustments.
+* **End of game:** a player goes out with the bag empty, or there are 6 scoreless turns in a row (two full rounds when 5 or 6 play). Each player loses the value of their unplayed tiles, and a player who went out gains the opponents' totals. Ties go to the higher score before adjustments.
 * **Unseen tiles** (optional): the board shows them once the bag is empty, and each phone shows what its opponents hold.
 * **Zoomed board navigation (phone):** tap a square to zoom to a 7×7 area. Drag or swipe the board to pan around the full 15×15 board; use the arrow controls for precise two-square movement. The mouse wheel / trackpad also pans while zoomed. Use **◎** to recenter on your placement cursor, **↶ Last** to jump to the previous move, and **Full board** to return to the overview.
 * **Awards:** highest-scoring word, best cross-word, bingos, sharpest challenger, biggest bluffer, speed demon, and the top 3 "best moves you missed".
@@ -168,7 +158,7 @@ npm run build     # production client build into dist/
 ```
 shared/   boardConfig.js  tileDistribution.js  scoring.js  boardWords.js   (used by server + client)
 server/   index.js  gameEngine.js  dictionaryTrie.js  wordLookup.js  botAI.js  networkUtils.js
-client/   Vite + React + Tailwind: HostView, PlayerView, Lobby, Board, ZoomMiniBoard, TileRack,
+client/   Vite + React + Tailwind: HostView, PlayerView, Lobby, Board, Board3D, TileRack,
           WordPanel, HistoryList, ScoreBreakdown, ConfirmDialog, AudioEngine, AwardsModal
 android/  Java WebView + ZXing QR scanner app
 data/     dictionaries/ (enable1.txt …), custom-words.txt, lookup/lookup.json.gz (+ NOTICE.md), definitions.json, savegame.json (auto)

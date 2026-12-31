@@ -12,15 +12,15 @@ export default function BlankPicker({ picker, onPick, onClose, onRecall }) {
     <div className="fixed inset-0 z-40" onClick={onClose} data-blank-picker>
       <div className="panel rounded-2xl p-2 pop absolute shadow-2xl" style={{ left, top, width: W }} onClick={(e) => e.stopPropagation()}>
         <div className="text-xs muted px-1 pb-1 flex justify-between">
-          <span>Blank is…{picker.current ? ` (now ${picker.current})` : ''}</span>
+          <span>Which letter is the blank?{picker.current ? ` Now ${picker.current}.` : ''}</span>
           <button className="underline" onClick={onClose}>close</button>
         </div>
         <div className="grid grid-cols-9 gap-1">
           {ALPHA.split('').map((L) => (
-            <button key={L} className={`btn py-1.5 px-0 text-base font-black ${picker.current === L ? 'btn-accent' : ''}`} onClick={() => onPick(L)}>{L}</button>
+            <button key={L} className={`btn py-1.5 px-0 text-base font-bold ${picker.current === L ? 'btn-accent' : ''}`} onClick={() => onPick(L)}>{L}</button>
           ))}
         </div>
-        {onRecall && <button className="btn w-full mt-1.5 py-1 text-sm" onClick={onRecall}>↩ Recall this tile</button>}
+        {onRecall && <button className="btn w-full mt-1.5 py-1 text-sm" onClick={onRecall}>Take this tile back</button>}
       </div>
     </div>
   );

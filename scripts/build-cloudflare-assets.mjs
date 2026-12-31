@@ -7,47 +7,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { Dictionary } from '../server/dictionaryTrie.js';
-import { DAWG_MAGIC, DAWG_VERSION, parseWordList } from '../worker/flatDawg.js';
+import { buildFlatDawg, parseWordList, shardDefs } from '../worker/flatDawg.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const DATA = path.join(ROOT, 'data');
 const DIST_DATA = path.join(ROOT, 'dist', 'data');
-
-function serializeFlatDawg(dict) {
-  // BFS/DFS assign flat offsets to each reachable DAWG node
-  const order = [];
-  const offsets = new Map();
-  let cursor = 4; // 4-uint32 header
-
-  const visit = (node) => {
-    if (offsets.has(node.id)) return;
-    const keys = Object.keys(node.c).sort();
-    offsets.set(node.id, cursor);
-    order.push({ node, keys });
-    cursor += 1 + keys.length;
-    for (const k of keys) visit(node.c[k]);
-  };
-  visit(dict.root);
-
-  const u32 = new Uint32Array(cursor);
-  u32[0] = DAWG_MAGIC;
-  u32[1] = DAWG_VERSION;
-  u32[2] = dict.size;
-  u32[3] = offsets.get(dict.root.id);
-
-  for (const { node, keys } of order) {
-    const off = offsets.get(node.id);
-    u32[off] = (node.e ? 0x80000000 : 0) | keys.length;
-    for (let i = 0; i < keys.length; i++) {
-      const ch = keys[i].charCodeAt(0) - 65;
-      const childOff = offsets.get(node.c[keys[i]].id);
-      u32[off + 1 + i] = ((ch & 0x1f) << 27) | (childOff & 0x07ffffff);
-    }
-  }
-  return Buffer.from(u32.buffer, u32.byteOffset, u32.byteLength);
-}
 
 function buildDictionaries() {
   const srcDir = path.join(DATA, 'dictionaries');
@@ -72,15 +37,16 @@ function buildDictionaries() {
       if (fs.existsSync(dp)) defsFile = JSON.parse(fs.readFileSync(dp, 'utf8'));
     } catch { /* ignore */ }
 
-    const dict = new Dictionary();
-    dict.build(words);
-    const bin = serializeFlatDawg(dict);
+    const u32 = buildFlatDawg(words);
+    const bin = Buffer.from(u32.buffer, u32.byteOffset, u32.byteLength);
     fs.writeFileSync(path.join(outDir, `${id}.dawg.bin`), bin);
 
     const mergedDefs = { ...defs, ...defsFile };
     const hasDefs = Object.keys(mergedDefs).length > 0;
     if (hasDefs) {
-      fs.writeFileSync(path.join(outDir, `${id}.defs.json`), JSON.stringify(mergedDefs));
+      const defDir = path.join(outDir, 'defs', id);
+      fs.mkdirSync(defDir, { recursive: true });
+      for (const [k, d] of shardDefs(mergedDefs)) fs.writeFileSync(path.join(defDir, `${k.toLowerCase()}.json`), JSON.stringify(d));
     }
 
     const name = meta.name || id.toUpperCase();

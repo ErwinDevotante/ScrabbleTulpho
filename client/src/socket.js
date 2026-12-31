@@ -13,9 +13,24 @@ class WSClient {
     this.reconnectDelay = 500;
     this.reconnectTimer = null;
     this.pingTimer = null;
+    this.pongTimer = null;
     this.manualClose = false;
     this.status = 'connecting';
     this.connect();
+    // Phones freeze sockets when locked or when they switch networks; check at once instead of showing a stale "Online".
+    const wake = () => { if (document.visibilityState === 'visible') this.checkAlive(); };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('pageshow', wake);
+  }
+
+  /** Ping now; if nothing answers within 5 s the socket is dead, so replace it. */
+  checkAlive() {
+    if (this.manualClose) return;
+    if (!this.ws || this.ws.readyState > WebSocket.OPEN) { this.connect(); return; }
+    if (this.ws.readyState !== WebSocket.OPEN) return;
+    try { this.ws.send('ping'); } catch { /* handled by the timer */ }
+    if (!this.pongTimer) this.pongTimer = setTimeout(() => { this.disconnect(); this.connect(); }, 5000);
   }
 
   _url() {
@@ -57,6 +72,7 @@ class WSClient {
       };
 
       ws.onmessage = (ev) => {
+        clearTimeout(this.pongTimer); this.pongTimer = null; // any traffic proves the link is alive
         if (ev.data === 'pong') return;
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
@@ -109,16 +125,14 @@ class WSClient {
 
   _startPing() {
     this._stopPing();
-    this.pingTimer = setInterval(() => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        try { this.ws.send('ping'); } catch { /* ignore */ }
-      }
-    }, 25000);
+    this.pingTimer = setInterval(() => this.checkAlive(), 25000);
   }
 
   _stopPing() {
     clearInterval(this.pingTimer);
     this.pingTimer = null;
+    clearTimeout(this.pongTimer);
+    this.pongTimer = null;
   }
 
   _failPending() {

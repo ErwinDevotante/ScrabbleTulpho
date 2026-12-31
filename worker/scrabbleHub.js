@@ -4,10 +4,19 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Game } from '../server/gameEngine.js';
 import { bestMove } from '../server/botAI.js';
-import { FlatDictionary, SortedDictionary, parseWordList, slug, MIN_WORDS, WORD_RE } from './flatDawg.js';
+import { FlatDictionary, SortedDictionary, buildFlatDawg, shardDefs, parseWordList, slug, MIN_WORDS, WORD_RE } from './flatDawg.js';
 
 const LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
 const CHUNK_SIZE = 256 * 1024; // 256 KB per SQLite chunk row (well under 2 MB DO SQLite row limit)
+
+const HOUR = 3600e3;
+const DRAW_AUTO_MS = 20000; // opening draw: draw for anyone who has not tapped the bag by then
+
+/** Saved rooms nobody has touched for this long are removed. */
+function roomExpired(state, updatedAt) {
+  const ttl = ['playing', 'challenge', 'draw'].includes(state.phase) ? 14 * 24 * HOUR : 24 * HOUR;
+  return Date.now() - updatedAt > ttl;
+}
 
 function timingSafeEqualStr(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
@@ -58,13 +67,26 @@ export class ScrabbleHub extends DurableObject {
           data TEXT NOT NULL,
           PRIMARY KEY (dict_id, chunk_idx)
         );
+        CREATE TABLE IF NOT EXISTS custom_dict_bins (
+          dict_id TEXT NOT NULL,
+          chunk_idx INTEGER NOT NULL,
+          data BLOB NOT NULL,
+          PRIMARY KEY (dict_id, chunk_idx)
+        );
+        CREATE TABLE IF NOT EXISTS custom_dict_defs (
+          dict_id TEXT NOT NULL,
+          prefix TEXT NOT NULL,
+          data TEXT NOT NULL,
+          PRIMARY KEY (dict_id, prefix)
+        );
       `);
     });
   }
 
   async ensureReady() {
     if (this.readyPromise) return this.readyPromise;
-    this.readyPromise = this._init();
+    // A failed start (e.g. one bad asset fetch) must not poison this object: let the next request try again.
+    this.readyPromise = this._init().catch((e) => { this.readyPromise = null; throw e; });
     return this.readyPromise;
   }
 
@@ -105,37 +127,44 @@ export class ScrabbleHub extends DurableObject {
 
     // 4. Load persisted rooms from SQLite
     const defaultDict = await this.getDict(this.defaultDictId(), true);
-    const cutoff = Date.now() - 12 * 3600e3;
-    for (const row of this.sql.exec('SELECT code, state_json FROM rooms')) {
+    this.rooms.clear();
+    for (const row of [...this.sql.exec('SELECT code, state_json, updated_at FROM rooms')]) {
+      let game;
       try {
         const parsed = JSON.parse(row.state_json);
-        if (!parsed.players?.length || (parsed.phase === 'ended' && parsed.end?.endedAt < cutoff)) {
-          this.sql.exec('DELETE FROM rooms WHERE code = ?', row.code);
-          continue;
-        }
-        const game = Game.fromJSON(parsed, defaultDict);
-        await this.syncDict(game);
-        this.makeRoom(game, false);
-      } catch {
+        // An empty lobby is a host waiting for players, not a dead room: only age removes a room.
+        if (!roomExpired(parsed, row.updated_at)) game = Game.fromJSON(parsed, defaultDict, { resume: true });
+      } catch { /* unreadable: drop it below */ }
+      if (!game) {
         this.sql.exec('DELETE FROM rooms WHERE code = ?', row.code);
+        continue;
       }
+      await this.syncDict(game);
+      this.makeRoom(game, false);
     }
 
     // 5. Reconcile connection status from hibernated WebSockets
+    const online = new Set();
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAtt(ws);
-      if (att.room && att.playerId) {
-        const room = this.rooms.get(att.room);
-        if (room) room.game.setConnected(att.playerId, true);
-      }
+      if (att.room && att.playerId) online.add(`${att.room}:${att.playerId}`);
     }
+    for (const [code, room] of this.rooms) {
+      for (const p of room.game.players) {
+        const on = online.has(`${code}:${p.id}`);
+        if (!p.isBot && p.connected !== on) room.game.setConnected(p.id, on);
+      }
+      this.planAutomation(room);
+    }
+    this.scheduleNextAlarm();
   }
 
   // ───────────────────────────── dictionaries ─────────────────────────────
   allDictMeta() {
     const map = new Map();
-    for (const d of this.staticManifest || []) map.set(d.id, { id: d.id, name: d.name, count: d.count, source: 'static', hasDefs: !!d.hasDefs });
     for (const d of this.customDicts.values()) map.set(d.id, { id: d.id, name: d.name, count: d.count, source: 'custom', hasDefs: true });
+    // built-in dictionaries win over an import with the same name
+    for (const d of this.staticManifest || []) map.set(d.id, { id: d.id, name: d.name, count: d.count, source: 'static', hasDefs: !!d.hasDefs });
     return map;
   }
 
@@ -166,34 +195,63 @@ export class ScrabbleHub extends DurableObject {
     const meta = this.allDictMeta().get(rid);
     let dict;
     if (meta?.source === 'custom') {
-      const row = [...this.sql.exec('SELECT defs_json FROM custom_dicts WHERE id = ?', rid)][0];
-      const defs = row ? JSON.parse(row.defs_json || '{}') : {};
-      let fullText = '';
-      for (const ch of this.sql.exec('SELECT data FROM custom_dict_chunks WHERE dict_id = ? ORDER BY chunk_idx ASC', rid)) {
-        fullText += ch.data;
-      }
-      const words = fullText ? fullText.split('\n').filter(Boolean) : [];
-      dict = new SortedDictionary(words, { definitions: defs, houseWords: includeHouse ? this.house : null, lexiconId: rid });
+      dict = new FlatDictionary(this.loadCustomBin(rid), { houseWords: includeHouse ? this.house : null, lexiconId: rid });
     } else {
       const binRes = await this.env.ASSETS.fetch(new Request(`https://assets.local/data/dictionaries/${rid}.dawg.bin`));
-      if (!binRes.ok) {
-        dict = new SortedDictionary([], { houseWords: includeHouse ? this.house : null, lexiconId: rid });
-      } else {
-        const buf = await binRes.arrayBuffer();
-        let defs = {};
-        if (meta?.hasDefs) {
-          try {
-            const dr = await this.env.ASSETS.fetch(new Request(`https://assets.local/data/dictionaries/${rid}.defs.json`));
-            if (dr.ok) defs = await dr.json();
-          } catch { /* ignore */ }
-        }
-        dict = new FlatDictionary(buf, { definitions: defs, houseWords: includeHouse ? this.house : null, lexiconId: rid });
-      }
+      // Never cache a failed load as an empty dictionary: every word would be "invalid" until the object restarts.
+      if (!binRes.ok) throw new Error(`Dictionary ${rid} could not be loaded (${binRes.status})`);
+      dict = new FlatDictionary(await binRes.arrayBuffer(), { houseWords: includeHouse ? this.house : null, lexiconId: rid });
     }
 
     if (this.dictCache.size >= 4) this.dictCache.delete(this.dictCache.keys().next().value);
     this.dictCache.set(key, dict);
     return dict;
+  }
+
+  storeCustomBin(id, u32) {
+    const bytes = new Uint8Array(u32.buffer, u32.byteOffset, u32.byteLength);
+    this.sql.exec('DELETE FROM custom_dict_bins WHERE dict_id = ?', id);
+    for (let i = 0, idx = 0; i < bytes.length; i += CHUNK_SIZE, idx++) {
+      this.sql.exec('INSERT INTO custom_dict_bins (dict_id, chunk_idx, data) VALUES (?, ?, ?)', id, idx, bytes.slice(i, i + CHUNK_SIZE).buffer);
+    }
+  }
+
+  /** Flat DAWG of an imported dictionary. Imports saved as text by v1.2 are converted on first use. */
+  loadCustomBin(id) {
+    const chunks = [...this.sql.exec('SELECT data FROM custom_dict_bins WHERE dict_id = ? ORDER BY chunk_idx', id)].map((r) => new Uint8Array(r.data));
+    if (chunks.length) {
+      const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+      let at = 0;
+      for (const c of chunks) { out.set(c, at); at += c.length; }
+      return out.buffer;
+    }
+    let text = '';
+    for (const r of this.sql.exec('SELECT data FROM custom_dict_chunks WHERE dict_id = ? ORDER BY chunk_idx', id)) text += r.data;
+    const u32 = buildFlatDawg(text.split('\n').filter(Boolean));
+    this.storeCustomBin(id, u32);
+    this.sql.exec('DELETE FROM custom_dict_chunks WHERE dict_id = ?', id);
+    return u32;
+  }
+
+  /** Definition from the house list or the active lexicon; loads only the word's two-letter shard. */
+  async define(dict, word) {
+    if (word.length < 2) return null;
+    if (dict.house?.get(word)) return dict.house.get(word);
+    const meta = this.allDictMeta().get(dict.lexiconId);
+    if (!meta?.hasDefs) return null;
+    const prefix = word.slice(0, 2);
+    try {
+      if (meta.source === 'static') {
+        const res = await this.env.ASSETS.fetch(new Request(`https://assets.local/data/dictionaries/defs/${meta.id}/${prefix.toLowerCase()}.json`));
+        return res.ok ? (await res.json())[word] || null : null;
+      }
+      const row = [...this.sql.exec('SELECT data FROM custom_dict_defs WHERE dict_id = ? AND prefix = ?', meta.id, prefix)][0];
+      if (row) return JSON.parse(row.data)[word] || null;
+      const old = [...this.sql.exec('SELECT defs_json FROM custom_dicts WHERE id = ?', meta.id)][0];
+      return JSON.parse(old?.defs_json || '{}')[word] || null;
+    } catch {
+      return null;
+    }
   }
 
   async syncDict(game) {
@@ -287,7 +345,7 @@ export class ScrabbleHub extends DurableObject {
         Promise.resolve().then(() => {
           try {
             if (!game.dict?.size || !game.dict?.isFlat) return;
-            const best = bestMove(boardBefore, rackBefore, game.dict, { timeLimitMs: 120, maxSteps: 45000 });
+            const best = bestMove(boardBefore, rackBefore, game.dict, { maxSteps: 1500000 });
             if (best) {
               const main = best.words.find((w) => w.isMain);
               const h = game.s.history.find((x) => x.i === entry.i && x.ts === entry.ts);
@@ -337,8 +395,8 @@ export class ScrabbleHub extends DurableObject {
     }
     if (hosts.length) {
       const seats = g.s.players
-        .filter((p) => !p.isBot)
-        .map((p) => ({ id: p.id, name: p.name, code: p.recoveryCode, connected: p.connected }));
+        .filter((p) => !p.isBot || p.takenOver)
+        .map((p) => ({ id: p.id, name: p.name, code: p.recoveryCode, connected: p.connected && !p.takenOver, takenOver: !!p.takenOver }));
       const seatsMsg = JSON.stringify({ e: 'host:seats', d: seats });
       for (const ws of hosts) {
         try { ws.send(seatsMsg); } catch { /* ignore */ }
@@ -364,17 +422,20 @@ export class ScrabbleHub extends DurableObject {
       });
       if (botPending && !tm.drawBotAt) tm.drawBotAt = t + 750;
       if (!botPending) tm.drawBotAt = null;
+      tm.drawAutoAt = s.draw.complete ? null : (s.draw.startedAt || t) + DRAW_AUTO_MS;
       if (s.draw.complete && !tm.drawResolveAt) tm.drawResolveAt = t + 2400;
       if (!s.draw.complete) tm.drawResolveAt = null;
     } else {
       tm.drawBotAt = null;
+      tm.drawAutoAt = null;
       tm.drawResolveAt = null;
     }
 
     // Bot turn
     const cur = g.current();
     if (s.phase === 'playing' && !s.paused && cur?.isBot) {
-      if (!tm.botTurnAt) tm.botTurnAt = t + 1400;
+      // leave the shared screen time to show the previous word before the bot answers
+      if (!tm.botTurnAt) tm.botTurnAt = t + 1500 + Math.min(7, s.lastMove?.i === s.history.length ? s.lastMove.cells.length : 0) * 260;
     } else {
       tm.botTurnAt = null;
     }
@@ -403,10 +464,11 @@ export class ScrabbleHub extends DurableObject {
       const g = room.game;
       const s = g.s;
       const tm = room.timers;
-      consider(tm.drawBotAt);
-      consider(tm.drawResolveAt);
-      consider(tm.botTurnAt);
-      consider(tm.challengeAt);
+      if (tm.drawBotAt) consider(tm.drawBotAt);
+      if (tm.drawAutoAt) consider(tm.drawAutoAt);
+      if (tm.drawResolveAt) consider(tm.drawResolveAt);
+      if (tm.botTurnAt) consider(tm.botTurnAt);
+      if (tm.challengeAt) consider(tm.challengeAt);
 
       if (!s.paused) {
         if (s.phase === 'challenge' && s.pending?.endsAt) consider(s.pending.endsAt);
@@ -449,6 +511,15 @@ export class ScrabbleHub extends DurableObject {
         }
       }
 
+      // 1b. Somebody is away: draw for them so the game can start
+      if (tm.drawAutoAt && now >= tm.drawAutoAt) {
+        tm.drawAutoAt = null;
+        if (s.phase === 'draw' && s.draw && !s.draw.complete) {
+          for (const id of s.draw.eligible) if (!s.draw.results[id]) g.drawOpening(id);
+          dirty = true;
+        }
+      }
+
       // 2. Resolve opening draw
       if (tm.drawResolveAt && now >= tm.drawResolveAt) {
         tm.drawResolveAt = null;
@@ -471,12 +542,12 @@ export class ScrabbleHub extends DurableObject {
       if (tm.challengeAt && now >= tm.challengeAt) {
         tm.challengeAt = null;
         if (s.phase === 'challenge' && s.pending && !s.paused) {
-          for (const b of s.players.filter((p) => p.isBot && p.id !== s.pending.playerId)) {
-            if (g.botWantsChallenge(b.id)) {
-              g.challenge(b.id);
-              dirty = true;
-              break;
-            }
+          for (const b of s.players.filter((p) => p.isBot && p.id !== s.pending.playerId && !s.pending.accepted.includes(p.id))) {
+            if (s.phase !== 'challenge') break;
+            // a bot that lets the play stand counts as "accepted", so the window can close early
+            if (g.botWantsChallenge(b.id)) g.challenge(b.id);
+            else g.acceptPlay(b.id);
+            dirty = true;
           }
         }
       }
@@ -512,7 +583,7 @@ export class ScrabbleHub extends DurableObject {
       const room = this.rooms.get(roomCode);
       const dict = room ? room.game.dict : await this.getDict(this.defaultDictId(), true);
       const valid = word.length > 0 && word.length <= 15 && dict.has(word);
-      const lexDef = dict.define ? dict.define(word) : dict.definitions?.[word] || null;
+      const lexDef = await this.define(dict, word);
       const suggestions = valid ? [] : dict.suggest(word.slice(0, 3), 8);
       return Response.json({ valid, lexDef, suggestions });
     }
@@ -525,45 +596,29 @@ export class ScrabbleHub extends DurableObject {
       if (!room || !timingSafeEqualStr(tok, room.game.s.hostToken)) {
         return Response.json({ error: 'Only the host can import a dictionary.' }, { status: 403 });
       }
-      let body;
-      try {
-        body = await request.json();
-      } catch {
-        return Response.json({ error: 'Invalid JSON body.' }, { status: 400 });
-      }
-      if (typeof body?.text !== 'string' || typeof body?.name !== 'string') {
-        return Response.json({ error: 'Send { name, text }.' }, { status: 400 });
-      }
-      const label = body.name.trim().slice(0, 40);
+      const label = decodeURIComponent(request.headers.get('x-dict-name') || '').trim().slice(0, 40);
       const id = slug(label);
       if (!id) return Response.json({ error: 'Give the dictionary a name (letters and numbers).' }, { status: 400 });
-      if (id === 'legacy') return Response.json({ error: 'That name is reserved.' }, { status: 400 });
+      if (id === 'legacy' || (this.staticManifest || []).some((d) => d.id === id)) {
+        return Response.json({ error: 'That name belongs to a built-in dictionary. Pick another one.' }, { status: 400 });
+      }
 
-      const { words, defs } = parseWordList(body.text);
+      const { words, defs } = parseWordList(await request.text());
       if (words.length < MIN_WORDS) {
         return Response.json({
           error: `Only ${words.length} valid words found (need at least ${MIN_WORDS}). Use one word per line, or WORD<tab>definition.`,
         }, { status: 400 });
       }
 
-      const defsJson = JSON.stringify(defs);
-      this.sql.exec(
-        'INSERT OR REPLACE INTO custom_dicts (id, name, count, defs_json) VALUES (?, ?, ?, ?)',
-        id,
-        label,
-        words.length,
-        defsJson.length <= 1_500_000 ? defsJson : '{}',
-      );
-      this.sql.exec('DELETE FROM custom_dict_chunks WHERE dict_id = ?', id);
-      const joined = words.join('\n');
-      for (let i = 0, idx = 0; i < joined.length; i += CHUNK_SIZE, idx++) {
-        this.sql.exec(
-          'INSERT INTO custom_dict_chunks (dict_id, chunk_idx, data) VALUES (?, ?, ?)',
-          id,
-          idx,
-          joined.slice(i, i + CHUNK_SIZE),
-        );
-      }
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec('INSERT OR REPLACE INTO custom_dicts (id, name, count, defs_json) VALUES (?, ?, ?, ?)', id, label, words.length, '{}');
+        this.sql.exec('DELETE FROM custom_dict_chunks WHERE dict_id = ?', id);
+        this.storeCustomBin(id, buildFlatDawg(words));
+        this.sql.exec('DELETE FROM custom_dict_defs WHERE dict_id = ?', id);
+        for (const [prefix, d] of shardDefs(defs)) {
+          this.sql.exec('INSERT INTO custom_dict_defs (dict_id, prefix, data) VALUES (?, ?, ?)', id, prefix, JSON.stringify(d));
+        }
+      });
       this.customDicts.set(id, { id, name: label, count: words.length });
       for (const k of [...this.dictCache.keys()]) if (k.startsWith(`${id}|`)) this.dictCache.delete(k);
 
@@ -654,6 +709,14 @@ export class ScrabbleHub extends DurableObject {
           g.updateSettings(safeArg);
           await this.syncDict(g);
           reply({ ok: true });
+          if (safeArg.spectators === false) {
+            for (const mirror of this.roomSockets(g.s.roomCode).all) {
+              const a = this.getAtt(mirror);
+              if (a.hostRoom || a.playerId) continue;
+              this.send(mirror, { e: 'spectateEnd', d: {} });
+              this.setAtt(mirror, { room: null });
+            }
+          }
           this.broadcast(room);
           return;
         }
@@ -694,12 +757,20 @@ export class ScrabbleHub extends DurableObject {
             this.send(targetWs, { e: 'kicked', d: {} });
             this.setAtt(targetWs, { playerId: null });
           }
-        } else if (ev === 'host:takeOver') r = g.takeOver(safeArg.playerId, safeArg.level);
+        } else if (ev === 'host:takeOver') {
+          r = g.takeOver(safeArg.playerId, safeArg.level);
+          const seatWs = r.ok && this.roomSockets(g.s.roomCode).players.get(safeArg.playerId);
+          if (seatWs) {
+            this.send(seatWs, { e: 'takenOver', d: {} });
+            this.setAtt(seatWs, { playerId: null });
+          }
+        }
         else if (ev === 'host:start') r = g.start();
         else if (ev === 'host:pause') g.setPaused(!!safeArg.paused);
         else if (ev === 'host:undo') { room.timers.botTurnAt = null; r = g.undo(); }
         else if (ev === 'host:skip') { room.timers.botTurnAt = null; r = g.hostSkip(); }
         else if (ev === 'host:forceEnd') r = g.forceEnd();
+        else if (ev === 'host:rematch') r = g.rematch();
         else if (ev === 'host:newGame') g.resetToLobby();
         else return reply({ error: 'Unknown host action.' });
 
@@ -763,7 +834,9 @@ export class ScrabbleHub extends DurableObject {
         const a = arg && typeof arg === 'object' ? arg : {};
         const r = a.r | 0;
         const c = a.c | 0;
-        const payload = a.hide ? null : { playerId: pid, r, c, dir: a.dir === 'V' ? 'V' : 'H', count: Math.min(7, a.count | 0) };
+        const payload = a.hide ? null : { playerId: pid, r, c, dir: a.dir === 'V' ? 'V' : 'H',
+          // squares only: the shared screen shows these tiles face down
+          cells: (Array.isArray(a.cells) ? a.cells : []).slice(0, 7).map((x) => ({ r: x?.r | 0, c: x?.c | 0 })).filter((x) => x.r >= 0 && x.c >= 0 && x.r < 15 && x.c < 15) };
         const { all } = this.roomSockets(room.game.s.roomCode);
         const msgStr = JSON.stringify({ e: 'cursor', d: payload });
         for (const s of all) {
@@ -785,6 +858,14 @@ export class ScrabbleHub extends DurableObject {
         const g = room.game;
         let r;
         if (ev === 'player:draw') r = g.drawOpening(pid);
+        else if (ev === 'player:check') return reply(g.checkPlay(pid, safeArg.placements));
+        else if (ev === 'player:leave') {
+          // in the lobby the seat is freed; mid-game it stays (offline) so the host can hand it to a bot
+          if (g.s.phase === 'lobby') g.kick(pid);
+          else g.setConnected(pid, false);
+          this.setAtt(ws, { room: null, playerId: null });
+          r = { ok: true };
+        }
         else if (ev === 'player:play') {
           r = g.play(pid, safeArg.placements);
           if (r.error && r.invalid?.length) {

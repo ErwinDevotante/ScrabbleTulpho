@@ -1,8 +1,14 @@
-// Offline word lookup client. Talks to the LAN server only (/api/lookup) — no internet needed.
+// Word lookup client (/api/lookup on the game's own Worker).
 const cache = new Map();
 let room = '';
 /** Lookups use the room's active lexicon for the 'valid?' flag and definition fallback. */
-export function setLookupRoom(code) { if (code !== room) { room = code || ''; cache.clear(); } }
+let version = '';
+export function setLookupRoom(state) {
+  const code = state?.roomCode || '';
+  // a new dictionary or house word changes which words are valid, so cached answers must go
+  const v = `${code}|${state?.dictionaryName}|${state?.houseCount}|${state?.settings?.houseWords}`;
+  if (v !== version) { version = v; room = code; cache.clear(); }
+}
 
 /** @returns {Promise<{word,valid,status,entries,pronunciation,inflectionOf,source,suggestions?}>} */
 export function fetchLookup(word) {

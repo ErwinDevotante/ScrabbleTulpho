@@ -1,8 +1,9 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import Board from './Board.jsx';
+import { boundsOf, runMove, reducedMotion } from '../camera.js';
 import { BOARD_SIZE } from '@shared/boardConfig.js';
 
-const MIN_SCALE = 1, MAX_SCALE = 3.2, DOUBLE_TAP_SCALE = 2.2, EDGE = 36;
+const MIN_SCALE = 1, MAX_SCALE = 3.2, DOUBLE_TAP_SCALE = 2.2, EDGE = 36, PILL = 50, STRIP = 44;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const ease = (t) => 1 - Math.pow(1 - t, 3);
 
@@ -22,6 +23,11 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
   const wrap = useRef(null);
   const stage = useRef(null);
   const [side, setSide] = useState(0);
+  const [pillSide, setPillSide] = useState(false); // vertical pill beside the board (wide screens)
+  // Stable callbacks keep the memoised 225-square board from re-rendering on every clock tick.
+  const cb = useRef({}); cb.current = { onCellClick, onTileClick };
+  const cellClick = useCallback((r, c) => cb.current.onCellClick?.(r, c), []);
+  const tileClick = useCallback((r, c) => (cb.current.onTileClick || cb.current.onCellClick)?.(r, c), []);
   const [scaleLabel, setScaleLabel] = useState(1);
   const [ghost, setGhost] = useState(null); // dragging a draft tile
   const T = useRef({ x: 0, y: 0, s: 1 });
@@ -40,8 +46,9 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
     const cw = S * t.s, ch = S * t.s;
     return {
       s: t.s,
-      x: cw <= w ? (w - cw) / 2 : clamp(t.x, w - cw, 0),
-      y: ch <= h ? (h - ch) / 2 : clamp(t.y, h - ch, 0),
+      x: cw <= w ? Math.max(0, Math.min((w - cw) / 2, h - ch < PILL && w - S >= STRIP ? w - cw - STRIP : Infinity)) : clamp(t.x, w - cw, 0),
+      // when there is spare height, leave room for the zoom pill below the board instead of covering squares
+      y: ch <= h ? Math.max(0, Math.min((h - ch) / 2, h - ch - PILL)) : clamp(t.y, h - ch, 0),
     };
   };
   const apply = useCallback((t, { label = true } = {}) => {
@@ -52,7 +59,8 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
     return c;
   }, []);
 
-  const stop = () => { cancelAnimationFrame(anim.current); cancelAnimationFrame(inertia.current); clearTimeout(returnTimer.current); };
+  const cancelMove = useRef(() => {});
+  const stop = () => { cancelMove.current(); cancelAnimationFrame(anim.current); cancelAnimationFrame(inertia.current); clearTimeout(returnTimer.current); };
   const animateTo = useCallback((target, ms = 240) => {
     cancelAnimationFrame(anim.current); cancelAnimationFrame(inertia.current);
     const from = { ...T.current }; const to = clampT(target); const t0 = performance.now();
@@ -82,6 +90,7 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
       const w = el.clientWidth, h = el.clientHeight, S = Math.floor(Math.min(w, h));
       size.current = { w, h, side: S };
       setSide(S);
+      setPillSide(h - S < PILL && w - S >= STRIP);
       apply(T.current, { label: false });
     };
     measure();
@@ -203,9 +212,13 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
       const now = performance.now(), p = local(e), lt = lastTap.current;
       if (now - lt.t < 320 && Math.hypot(p.x - lt.x, p.y - lt.y) < 28) {
         lastTap.current = { t: 0, x: 0, y: 0 };
+        suppress.current = true; // the second tap means "zoom", not "turn the arrow"
+        setTimeout(() => { suppress.current = false; }, 0);
         if (T.current.s > 1.05) animateTo({ s: 1, x: 0, y: 0 });
         else animateTo(centreOnPoint(p.x, p.y, DOUBLE_TAP_SCALE));
-      } else lastTap.current = { t: now, x: p.x, y: p.y };
+        return;
+      }
+      lastTap.current = { t: now, x: p.x, y: p.y };
     }
     suppress.current = false;
   };
@@ -242,19 +255,34 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
     st.raf = requestAnimationFrame(loop);
   }
 
+  /** Transform that fills ~70% of the viewport with `cells`. */
+  const framing = (cells, max = MAX_SCALE) => {
+    const b = boundsOf(cells);
+    return centreOn((b.c + 0.5) / BOARD_SIZE, (b.r + 0.5) / BOARD_SIZE, clamp((BOARD_SIZE / Math.max(b.span, 3)) * 0.7, 1.25, max));
+  };
+  const goHome = (ms = 700) => animateTo({ s: 1, x: 0, y: 0 }, ms);
+
   useImperativeHandle(ref, () => ({
+    followDraft: (cells) => { cancelMove.current(); if (cells?.length) animateTo(framing(cells, 1.9), 480); },
+    /** Action camera: close in on each tile as it lands, show the finished word, pull back. */
+    playMove: (cells, word) => {
+      cancelMove.current(); clearTimeout(returnTimer.current);
+      if (reducedMotion()) return;
+      cancelMove.current = runMove(cells, {
+        tile: (c, i) => animateTo(framing([c], 2.7), i ? 300 : 380),
+        word: () => animateTo(framing(word, 2.4), 420),
+        done: () => goHome(),
+      });
+    },
     cellAt, cellRect, hoverCell: setHover, edgePan,
     getScale: () => T.current.s,
-    reset: () => animateTo({ s: 1, x: 0, y: 0 }),
+    reset: () => { cancelMove.current(); goHome(320); },
     zoomToCell: (r, c, s = DOUBLE_TAP_SCALE) => animateTo(centreOn((c + 0.5) / BOARD_SIZE, (r + 0.5) / BOARD_SIZE, clamp(s, MIN_SCALE, MAX_SCALE))),
     /** Smoothly zoom so `cells` fill ~70% of the viewport; optionally ease back to 1.0x after `returnAfter` ms. */
     focusCells: (cells, { returnAfter = 0 } = {}) => {
       if (!cells?.length) return;
-      const rs = cells.map((c) => c.r), cs = cells.map((c) => c.c);
-      const r0 = Math.min(...rs), r1 = Math.max(...rs) + 1, c0 = Math.min(...cs), c1 = Math.max(...cs) + 1;
-      const span = Math.max(r1 - r0, c1 - c0, 3);
-      const s = clamp((BOARD_SIZE / span) * 0.7, 1.4, MAX_SCALE);
-      animateTo(centreOn((c0 + c1) / 2 / BOARD_SIZE, (r0 + r1) / 2 / BOARD_SIZE, s), 420);
+      cancelMove.current();
+      animateTo(framing(cells), 420);
       clearTimeout(returnTimer.current);
       if (returnAfter) returnTimer.current = setTimeout(() => animateTo({ s: 1, x: 0, y: 0 }, 520), returnAfter);
     },
@@ -280,10 +308,10 @@ const InteractiveBoardViewport = forwardRef(function InteractiveBoardViewport({
       onClickCapture={(e) => { if (suppress.current) { e.preventDefault(); e.stopPropagation(); } }}>
       <div ref={stage} className="bv-stage board-wrap" style={{ width: side, height: side }}>
         <Board board={board} pending={pending} cursor={cursor} aim={aim} lastMove={lastMove} tentativeCells={tentativeCells}
-          selectedWordCells={selectedWordCells} onCellClick={onCellClick} onTileClick={onTileClick} longLabels={longLabels} animate={animate} />
+          selectedWordCells={selectedWordCells} onCellClick={cellClick} onTileClick={tileClick} longLabels={longLabels} animate={animate} />
       </div>
       {controls && (
-        <div className="bv-zoom" data-vp-ui role="group" aria-label="Board zoom">
+        <div className={`bv-zoom ${pillSide ? 'side' : ''}`} data-vp-ui role="group" aria-label="Board zoom">
           <button aria-label="Zoom out" onClick={() => step(1 / 1.35)} disabled={scaleLabel <= 1}>−</button>
           <button aria-label="Reset zoom" className="bv-reset" onClick={() => animateTo({ s: 1, x: 0, y: 0 })}>{scaleLabel.toFixed(1)}x</button>
           <button aria-label="Zoom in" onClick={() => step(1.35)} disabled={scaleLabel >= MAX_SCALE}>+</button>

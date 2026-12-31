@@ -54,7 +54,7 @@ export default function TileRack({ tiles, usedIds, onTap, onReorder, onDropOutsi
     <div
       ref={rowRef}
       data-rack
-      className={`grid grid-cols-7 ${big ? 'gap-2.5 px-2' : 'gap-1.5 px-1.5'} w-full ${blurred ? 'blur-rack' : ''}`}
+      className={`rack grid grid-cols-7 ${big ? 'gap-2.5 px-2' : 'gap-1.5 px-1.5'} w-full ${blurred ? 'blur-rack' : ''}`}
       onPointerMove={onPointerMove}
     >
       {tiles.map((t) => (
@@ -62,8 +62,7 @@ export default function TileRack({ tiles, usedIds, onTap, onReorder, onDropOutsi
           key={t.id}
           data-tid={t.id}
           className={`rtile ${usedIds?.has(t.id) ? 'used' : ''} ${selected?.has(t.id) ? 'sel' : ''} ${dragId === t.id ? 'dragging' : ''}`}
-          style={{ fontSize: big ? 'min(9vw, 7vh)' : 'min(7vw, 4.4vh)' }}
-          onPointerDown={(e) => onPointerDown(e, t)}
+                    onPointerDown={(e) => onPointerDown(e, t)}
           onPointerUp={(e) => onPointerUp(e, t)}
           onPointerCancel={endDrag}
         >

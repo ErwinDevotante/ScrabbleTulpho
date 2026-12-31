@@ -1,9 +1,10 @@
 import React, { memo, useMemo } from 'react';
+import { TILE_STEP_MS } from '../camera.js';
 import { BOARD_SIZE, PREMIUM, PREMIUM_LABEL, PREMIUM_LONG } from '@shared/boardConfig.js';
 
-export function Tile({ letter, value, blank, className = '', fontSize }) {
+export function Tile({ letter, value, blank, className = '', delay }) {
   return (
-    <div className={`tile ${blank ? 'blank' : ''} ${className}`} style={{ fontSize }}>
+    <div className={`tile ${blank ? 'blank' : ''} ${className}`} style={delay ? { animationDelay: `${delay}ms` } : undefined}>
       <span className="l">{letter}</span>
       {!blank && value > 0 && <span className="v">{value}</span>}
     </div>
@@ -14,27 +15,22 @@ export function Tile({ letter, value, blank, className = '', fontSize }) {
  * Generic square board view.
  * - rows/cols window: `view = { r0, c0, size }` (defaults to full 15x15)
  * - `pending`: Map key "r,c" -> placement (local, phone only)
- * - `aim`: { r, c, dir, count } aiming cursor (host) — shows trail, never letters
+ * - `aim`: { r, c, dir, cells } what the current player is doing — tiles face down, never letters
  */
 function BoardImpl({
   board, view, pending, lastMove, tentativeCells, cursor, aim, onCellClick, onTileClick, selectedWordCells, longLabels = false, animate = true,
 }) {
   const r0 = view?.r0 ?? 0, c0 = view?.c0 ?? 0, size = view?.size ?? BOARD_SIZE;
-  const cellFont = `calc(100cqmin / ${size} * ${size === BOARD_SIZE ? 0.56 : 0.5})`;
+  const cellFont = `calc(100cqmin / ${size} * ${size === BOARD_SIZE ? 0.6 : 0.54})`;
   const labelFont = `calc(100cqmin / ${size} * ${longLabels ? 0.2 : 0.37})`;
   const keyed = (cells) => new Set((cells || []).map(({ r, c }) => `${r},${c}`));
   const lastSet = useMemo(() => keyed(lastMove?.cells), [lastMove]);
+  // the newest tiles fall one after the other, in the order the camera visits them
+  const fall = useMemo(() => new Map((tentativeCells?.length ? tentativeCells : lastMove?.cells || []).map(({ r, c }, i) => [`${r},${c}`, i])), [lastMove, tentativeCells]);
+  const drafts = useMemo(() => keyed(aim?.cells), [aim]);
   const lastWord = useMemo(() => keyed(lastMove?.wordCells), [lastMove]);
   const tent = useMemo(() => keyed(tentativeCells), [tentativeCells]);
   const selectedWord = useMemo(() => keyed(selectedWordCells), [selectedWordCells]);
-  const trail = new Set();
-  if (aim) {
-    let { r, c } = aim; let n = Math.max(1, aim.count || 1);
-    while (n > 0 && r < BOARD_SIZE && c < BOARD_SIZE) {
-      if (!board[r][c]) { trail.add(`${r},${c}`); n--; }
-      if (aim.dir === 'V') r++; else c++;
-    }
-  }
   const cells = [];
   for (let r = r0; r < r0 + size; r++) {
     for (let c = c0; c < c0 + size; c++) {
@@ -47,7 +43,7 @@ function BoardImpl({
       let cls = `cell ${prem || ''}`;
       if (isCursor) cls += ' cursor';
       if (selectedWord.has(k)) cls += ' selected-word-cell';
-      if (isAim) cls += ' aim'; else if (trail.has(k)) cls += ' aim-trail';
+      if (isAim) cls += ' aim';
       cells.push(
         <div key={k} data-r={r} data-c={c} className={cls} onClick={() => { if (t && onTileClick) onTileClick(r, c); else onCellClick?.(r, c); }} style={{ fontSize: cellFont }}>
           {!t && !p && prem && (
@@ -59,9 +55,11 @@ function BoardImpl({
             <Tile
               key={`${k}-${t.n}`}
               letter={t.letter} value={t.value} blank={t.blank}
-              className={`${animate && lastSet.has(k) ? 'drop' : ''} ${lastSet.has(k) ? 'last-new' : lastWord.has(k) ? 'last' : ''} ${tent.has(k) ? 'tentative' : ''}`}
+              className={`${animate && fall.has(k) ? 'drop' : ''} ${lastSet.has(k) ? 'last-new' : lastWord.has(k) ? 'last' : ''} ${tent.has(k) ? 'tentative' : ''}`}
+              delay={animate && fall.has(k) ? fall.get(k) * TILE_STEP_MS : 0}
             />
           )}
+          {!t && !p && drafts.has(k) && <div className="tile facedown drop" />}
           {p && <Tile letter={p.letter} value={p.value} blank={p.blank} className="pending" />}
           {isCursor && !t && !p && <span className="arrow" style={{ fontSize: cellFont }}>{cursor.dir === 'V' ? '↓' : '→'}</span>}
         </div>

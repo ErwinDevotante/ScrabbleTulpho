@@ -1,5 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
+  // Deployed Worker name (part of your URL). Kept from before the rename: changing it creates a new, empty app.
   "name": "scrabble-lan",
   "main": "worker/index.js",
   "compatibility_date": "2025-09-01",
@@ -8,7 +9,7 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/ws"]
+    "run_worker_first": ["/api/*", "/ws", "/data/*"]
   },
   "durable_objects": {
     "bindings": [

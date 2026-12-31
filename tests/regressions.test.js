@@ -26,10 +26,12 @@ test('dictionary loader accepts valid one-letter words', () => {
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a one-tile opening move covering the center is evaluated', () => {
-  const ev = evaluateMove(emptyBoard(), [{ r: 7, c: 7, letter: 'A', value: 1, blank: false, tileId: 't1' }]);
+test('the opening move needs at least two tiles', () => {
+  const at = (c, letter) => ({ r: 7, c, letter, value: 1, blank: false, tileId: `t${c}` });
+  assert.equal(evaluateMove(emptyBoard(), [at(7, 'A')]).ok, false);
+  const ev = evaluateMove(emptyBoard(), [at(7, 'A'), at(8, 'T')]);
   assert.equal(ev.ok, true, ev.error);
-  assert.equal(ev.words[0].word, 'A');
+  assert.equal(ev.words[0].word, 'AT');
 });
 
 test('kicking during opening draw cannot leave a one-player draw', () => {
@@ -61,8 +63,8 @@ test('ending by kick during a challenge reverts tentative board tiles', () => {
   const b = g.addPlayer('Bob').player;
   g.start();
   const active = g.current();
-  active.rack = [{ id: 'only-tile', letter: 'A', value: 1 }];
-  const play = g.play(active.id, [{ r: 7, c: 7, tileId: 'only-tile' }]);
+  active.rack = [{ id: 'x1', letter: 'A', value: 1 }, { id: 'x2', letter: 'T', value: 1 }];
+  const play = g.play(active.id, [{ r: 7, c: 7, tileId: 'x1' }, { r: 7, c: 8, tileId: 'x2' }]);
   assert.equal(play.ok, true);
   assert.equal(g.s.phase, 'challenge');
   assert.ok(g.s.board[7][7]);

@@ -172,6 +172,8 @@ export async function cloudLookupWord(assets, raw, validityInfo) {
     inflectionOf: res.inflectionOf,
     source: res.source,
   };
+  // The lexicon's own short definition (e.g. Collins) is the one that explains why a word is playable.
+  if (lexDef && res.source === 'wordnet') out.lexDef = lexDef;
   if (!valid) out.suggestions = suggestions || [];
   return out;
 }

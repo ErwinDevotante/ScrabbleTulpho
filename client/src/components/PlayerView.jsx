@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { socket, emit, useConnection, syncClock, useNow, storage, fmtClock, vibrate } from '../socket.js';
 import { BOARD_SIZE } from '@shared/boardConfig.js';
 import { evaluateMove } from '@shared/scoring.js';
-import { LETTER_VALUES } from '@shared/tileDistribution.js';
+import { useKeepAwake } from '../keepAwake.js';
+import AudioEngine from './AudioEngine.js';
+import Icon from '../icons.jsx';
 import InteractiveBoardViewport from './InteractiveBoardViewport.jsx';
 import { THEMES, getTheme, applyTheme } from '../theme.js';
 import { setLookupRoom } from '../lookupClient.js';
@@ -11,6 +13,7 @@ import TileTracker from './TileTracker.jsx';
 import TileRack from './TileRack.jsx';
 import AwardsModal from './AwardsModal.jsx';
 import { JoinForm } from './Lobby.jsx';
+import TileWord from './TileWord.jsx';
 import WordPanel from './WordPanel.jsx';
 import HistoryList from './HistoryList.jsx';
 import ConfirmDialog from './ConfirmDialog.jsx';
@@ -19,47 +22,15 @@ import { wordsAt } from '@shared/boardWords.js';
 
 const SESSION_KEY = 'scrabble.session';
 const PENDING_KEY = 'scrabble.pending';
-const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
-// ───────────── keep-awake (wake lock on HTTPS, silent video loop on plain-HTTP LAN) ─────────────
-function useKeepAwake(enabled) {
-  const lockRef = useRef(null);
-  const videoRef = useRef(null);
-  useEffect(() => {
-    let cancelled = false;
-    const release = () => {
-      try { lockRef.current?.release(); } catch { /* ignore */ }
-      lockRef.current = null;
-      if (videoRef.current) { videoRef.current.pause(); videoRef.current.remove(); videoRef.current = null; }
-    };
-    if (!enabled) { release(); return undefined; }
-    const acquire = async () => {
-      if (window.isSecureContext && 'wakeLock' in navigator) {
-        try { lockRef.current = await navigator.wakeLock.request('screen'); return; } catch { /* fall back */ }
-      }
-      if (!videoRef.current && !cancelled) {
-        const v = document.createElement('video');
-        v.src = '/keepawake.mp4'; v.muted = true; v.loop = true; v.playsInline = true;
-        v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
-        Object.assign(v.style, { position: 'fixed', width: '1px', height: '1px', opacity: '0.01', pointerEvents: 'none', bottom: '0', left: '0' });
-        document.body.appendChild(v);
-        videoRef.current = v;
-      }
-      videoRef.current?.play().catch(() => {});
-    };
-    acquire();
-    const onVis = () => { if (document.visibilityState === 'visible') acquire(); };
-    document.addEventListener('visibilitychange', onVis);
-    return () => { cancelled = true; document.removeEventListener('visibilitychange', onVis); release(); };
-  }, [enabled]);
-}
-
-function StatusPill({ status, onReconnect }) {
-  const map = { connected: ['bg-emerald-500', 'Online'], connecting: ['bg-amber-500', 'Reconnecting'], offline: ['bg-rose-600', 'Offline'] };
+function StatusPill({ status, onReconnect, compact = false }) {
+  // While everything is fine a dot is enough; the header needs the space for name and score.
+  if (compact && status === 'connected') return <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0" role="status" aria-label="Online" title="Online" />;
+  const map = { connected: ['bg-emerald-500', 'Online'], connecting: ['bg-amber-500', 'Connecting'], offline: ['bg-rose-600', 'Offline'] };
   const [cls, label] = map[status];
   return (
     <button className={`rounded-full px-2.5 py-1 text-xs font-bold text-white ${cls}`} onClick={status !== 'connected' ? onReconnect : undefined}>
-      ● {label}{status !== 'connected' && ' · Retry'}
+      {label}{status !== 'connected' && ', tap to retry'}
     </button>
   );
 }
@@ -84,12 +55,15 @@ export default function PlayerView() {
   const [picker, setPicker] = useState(null);  // inline blank-letter popover { tile?, spot?, edit?, anchor }
   const [glance, setGlance] = useState(false);
   const [hidden, setHidden] = useState(false);
-  const [peek, setPeek] = useState(false);
   const [modal, setModal] = useState(null); // {type:'blank', tile} | {type:'swap'} | {type:'menu'}
   const [swapSel, setSwapSel] = useState(new Set());
   const [msg, setMsg] = useState(null);
   const [shake, setShake] = useState(false);
   const [keepAwake, setKeepAwake] = useState(() => storage.get('scrabble.keepAwake') ?? false);
+  const [turnSound, setTurnSound] = useState(() => storage.get('scrabble.turnSound') ?? false);
+  const [sending, setSending] = useState(false);
+  const [botSeat, setBotSeat] = useState(false);  // the host handed this seat to a bot
+  const [check, setCheck] = useState(null);       // live validity { key, invalid:[] }
   const [sortMode, setSortMode] = useState('az');
   const [inspect, setInspect] = useState(null);   // { words:[{dir,word,cells}], idx, entry? } — empty words = search mode
   const [confirm, setConfirm] = useState(null);   // { title, message, label, danger, run }
@@ -106,7 +80,7 @@ export default function PlayerView() {
 
   // ── join / auto-reconnect ──
   const join = useCallback(async (roomCode, name, recoveryCode) => {
-    supersededRef.current = false; setSuperseded(false);
+    supersededRef.current = false; setSuperseded(false); setBotSeat(false);
     setBusy(true);
     const s = storage.get(SESSION_KEY);
     const sameRoom = s && s.roomCode === roomCode;
@@ -130,15 +104,17 @@ export default function PlayerView() {
     };
     socket.on('connect', onConnect);
     if (socket.connected) onConnect();
-    const onState = (st) => { syncClock(st.serverNow); setState(st); setLookupRoom(st.roomCode); };
+    const onState = (st) => { syncClock(st.serverNow); setState(st); setLookupRoom(st); };
     const onPriv = (p) => setPriv(p);
     const onKicked = () => { storage.del(SESSION_KEY); setSession(null); setJoined(false); setJoinError('You were removed from the game by the host.'); };
     const onReplaced = () => { supersededRef.current = true; setSuperseded(true); };
+    const onTakenOver = () => { supersededRef.current = true; setBotSeat(true); };
+    socket.on('takenOver', onTakenOver);
     socket.on('state', onState);
     socket.on('private', onPriv);
     socket.on('kicked', onKicked);
     socket.on('replaced', onReplaced);
-    return () => { socket.off('connect', onConnect); socket.off('state', onState); socket.off('private', onPriv); socket.off('kicked', onKicked); socket.off('replaced', onReplaced); };
+    return () => { socket.off('takenOver', onTakenOver); socket.off('connect', onConnect); socket.off('state', onState); socket.off('private', onPriv); socket.off('kicked', onKicked); socket.off('replaced', onReplaced); };
   }, [join, roomParam]);
 
   // ── rack order sync ──
@@ -177,10 +153,13 @@ export default function PlayerView() {
   // ── your-turn / challenge haptics + auto glance ──
   const prevTurn = useRef(false);
   useEffect(() => {
-    if (myTurn && !prevTurn.current) { vibrate([120, 60, 120]); if (autoGlance) setGlance(false); flash('Your turn!', 'good'); }
+    if (myTurn && !prevTurn.current) { vibrate([120, 60, 120]); if (autoGlance) setGlance(false); flash('Your turn!', 'good'); if (turnSound) { AudioEngine.unlock(); AudioEngine.chime(); } }
     if (!myTurn && prevTurn.current && autoGlance) setGlance(true);
+    if (!myTurn) setMsg((m) => (m?.text === 'Your turn!' ? null : m));
     prevTurn.current = !!myTurn;
   }, [myTurn]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Players in another tab see whose turn it is in the tab title.
+  useEffect(() => { document.title = myTurn ? '● Your turn | Scrabble' : 'Scrabble'; }, [myTurn]);
   const prevChallenge = useRef(null);
   useEffect(() => {
     const k = state?.phase === 'challenge' && state.pending && state.pending.playerId !== me ? state.pending.endsAt : null;
@@ -192,9 +171,9 @@ export default function PlayerView() {
   // ── aiming cursor → host ──
   useEffect(() => {
     if (!myTurn) return;
-    const t = setTimeout(() => socket.emit('player:cursor', cursor ? { ...cursor, count: Math.max(1, pending.length) } : { hide: true }), 80);
+    const t = setTimeout(() => socket.emit('player:cursor', cursor || pending.length ? { ...(cursor || pending[pending.length - 1]), cells: pending.map(({ r, c }) => ({ r, c })) } : { hide: true }), 80);
     return () => clearTimeout(t);
-  }, [cursor, pending.length, myTurn]);
+  }, [cursor, pending, myTurn]);
 
   const flash = (text, kind = 'info') => setMsg({ text, kind, t: Date.now() });
   useEffect(() => { if (!msg) return; const t = setTimeout(() => setMsg(null), 2800); return () => clearTimeout(t); }, [msg]);
@@ -232,7 +211,7 @@ export default function PlayerView() {
   const placeTileAt = (tile, spot, letter) => {
     const blank = tile.letter === '?';
     setPending((prev) => [...prev, { tileId: tile.id, r: spot.r, c: spot.c, letter: blank ? letter : tile.letter, value: blank ? 0 : tile.value, blank }]);
-    let dir = cursor?.dir || 'H';
+    let dir = cursor?.dir || spot.dir || 'H';
     if (pending.length) { const f = pending[0]; if (f.r === spot.r && f.c !== spot.c) dir = 'H'; else if (f.c === spot.c && f.r !== spot.r) dir = 'V'; }
     const nx = step({ ...spot, dir });
     if (nx.r < BOARD_SIZE && nx.c < BOARD_SIZE) { setCursor({ ...nx, dir }); ensureVisible(nx.r, nx.c); }
@@ -327,16 +306,33 @@ export default function PlayerView() {
     return evaluateMove(board, pending);
   }, [board, pending]);
 
+  // Live ✓/✗ for the words being built (Strict mode with live preview on; the server decides).
+  const checkKey = preview?.ok ? pending.map((p) => `${p.tileId}@${p.r},${p.c}${p.letter}`).join('|') : '';
+  const liveCheck = !!(myTurn && checkKey && state.settings.livePreview && state.settings.mode === 'strict');
+  useEffect(() => {
+    if (!liveCheck) return undefined;
+    let live = true;
+    const t = setTimeout(async () => {
+      const r = await emit('player:check', { placements: pending.map(({ tileId, r: rr, c, letter }) => ({ tileId, r: rr, c, letter })) });
+      if (live && r.ok) setCheck({ key: checkKey, invalid: r.invalid });
+    }, 250);
+    return () => { live = false; clearTimeout(t); };
+  }, [liveCheck, checkKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const checked = liveCheck && check?.key === checkKey ? check : null;
+
   const submit = async () => {
+    if (sending) return;
     if (!pending.length) return fail('Place some tiles first.');
+    setSending(true);
     const r = await emit('player:play', { placements: pending.map(({ tileId, r: rr, c, letter }) => ({ tileId, r: rr, c, letter })) });
+    setSending(false);
     if (r.error) return fail(r.error);
     setPending([]); setCursor(null); setResetKey((k) => k + 1);
     socket.emit('player:cursor', { hide: true });
-    flash(r.pending ? 'Played — waiting for challenges…' : 'Nice play!', 'good');
+    flash(r.pending ? 'Played. Waiting for challenges…' : 'Played', 'good');
   };
   const pass = () => setConfirm({
-    title: 'Pass your turn?', message: 'You score nothing this turn. Six scoreless turns in a row end the game.', label: 'Pass',
+    title: 'Pass your turn?', message: `You score nothing this turn. ${state.scorelessLimit} scoreless turns in a row end the game.`, label: 'Pass',
     run: async () => { const r = await emit('player:pass'); if (r.error) fail(r.error); else { setPending([]); setCursor(null); } },
   });
   const doSwap = async () => {
@@ -346,18 +342,55 @@ export default function PlayerView() {
     flash('Tiles exchanged.', 'good');
   };
 
+  // ── keyboard play (laptops, tablets with a keyboard) ──
+  useEffect(() => {
+    if (!joined || superseded || botSeat || state?.phase !== 'playing' || state.paused) return undefined;
+    const onKey = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select')) return;
+      const letter = /^[a-z]$/i.test(e.key) ? e.key.toUpperCase() : null;
+      if (picker) {
+        if (letter) { e.preventDefault(); chooseBlank(letter); }
+        if (e.key === 'Escape') setPicker(null);
+        return;
+      }
+      if (confirm) return;
+      if (e.key === 'Escape') { if (modal) setModal(null); else if (inspect) setInspect(null); else recallAll(); return; }
+      if (modal || glance) return;
+      const spot = cursor || { r: 7, c: 7, dir: 'H' };
+      const arrow = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] }[e.key];
+      if (arrow) {
+        const r = Math.min(BOARD_SIZE - 1, Math.max(0, spot.r + (cursor ? arrow[0] : 0))), c = Math.min(BOARD_SIZE - 1, Math.max(0, spot.c + (cursor ? arrow[1] : 0)));
+        setCursor({ r, c, dir: spot.dir }); ensureVisible(r, c);
+      } else if (e.key === ' ') setCursor({ ...spot, dir: spot.dir === 'H' ? 'V' : 'H' });
+      else if (e.key === 'Backspace') undoLast();
+      else if (e.key === 'Enter') { if (myTurn) submit(); }
+      else if (letter) {
+        const free = orderedRack.filter((t) => !usedIds.has(t.id));
+        const blank = free.find((t) => t.letter === '?');
+        const tile = (e.shiftKey && blank) || free.find((t) => t.letter === letter) || blank;
+        const at = nextFree(spot);
+        if (!tile) fail(`No ${letter} on your rack.`);
+        else if (!at) fail('No room in that direction.');
+        else placeTileAt(tile, at, letter);
+      } else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   // ───────────── render ─────────────
   if (!joined) {
     return (
-      <div className="h-dvh-lock flex flex-col">
+      <div className="h-dvh-lock table-top flex flex-col">
         <div className="p-3 flex justify-end"><StatusPill status={conn} onReconnect={() => socket.connect()} /></div>
-        <div className="flex-1 min-h-0">
+        <div className="flex-1 min-h-0 overflow-y-auto">
           <JoinForm initialRoom={roomParam || session?.roomCode} initialName={session?.name} error={joinError} busy={busy || conn !== 'connected'} onJoin={join} />
         </div>
       </div>
     );
   }
-  if (!state || !priv) return <div className="h-dvh-lock flex items-center justify-center muted">Loading…</div>;
+  if (!state || !priv) return <div className="h-dvh-lock flex items-center justify-center table-top">Finding your seat…</div>;
 
   const you = state.players.find((p) => p.id === me);
   const cur = state.players.find((p) => p.id === state.currentPlayerId);
@@ -368,31 +401,66 @@ export default function PlayerView() {
     if (state.settings.timer === 'chess' && you?.clockMs != null) remaining = myTurn ? you.clockMs - (now - state.serverNow) : you.clockMs;
   }
   const timerText = remaining != null ? fmtClock(remaining) : (myTurn || (state.phase === 'playing' && cur)) && state.turnStartedAt ? fmtClock(now - state.turnStartedAt) : null;
+  // The bag count stays private when the host hides tile information.
+  const bag = ['playing', 'challenge'].includes(state.phase) && state.bagCount != null ? state.bagCount : null;
   const header = (
-    <>
-      <header className={`flex items-center gap-2 px-3 h-12 shrink-0 ${myTurn ? "turn-banner turn-pulse" : "panel"}`}>
-        <StatusPill status={conn} onReconnect={() => { socket.disconnect(); socket.connect(); }} />
+    <div className="ps-head shrink-0">
+      <header className={`flex items-center gap-2 px-3 h-14 shrink-0 ${myTurn ? 'ps-turn' : 'panel'}`}>
+        <StatusPill compact status={conn} onReconnect={() => { socket.disconnect(); socket.connect(); }} />
         <div className="min-w-0 flex-1" aria-live="polite">
-          <div className="font-bold truncate leading-tight">{you?.name} <span className="accent">{you?.score ?? 0}</span></div>
-          <div className="text-xs truncate">
-            {state.phase === 'playing' ? (myTurn ? <b className="accent">▶ Your turn</b> : <span className="muted">▶ {cur?.name}'s turn{cur && !cur.connected && !cur.isBot ? ' (offline)' : ''}</span>) : state.phase === 'challenge' ? <span className="muted">Challenge window</span> : <span className="muted">{state.phase}</span>}
-            <span className="muted">{' · '}🎒 {state.bagCount}</span>
+          <div className="font-semibold text-lg leading-tight truncate">{myTurn ? 'Your turn' : you?.name}</div>
+          <div className="text-sm truncate leading-tight">
+            {state.phase === 'playing' ? (myTurn ? null : <span className="muted">{cur?.name}'s turn{cur && !cur.connected && !cur.isBot ? ' (offline)' : ''}</span>) : state.phase === 'challenge' ? <span className="muted">Challenge window</span> : <span className="muted">{{ lobby: `Room ${state.roomCode}`, draw: 'Opening draw', ended: 'Game over' }[state.phase]}</span>}
+            {bag != null && myTurn && <span className="muted">{bag} tiles in the bag</span>}
           </div>
         </div>
-        {timerText && <div className={`font-mono font-bold text-lg ${remaining != null && remaining < 10000 ? 'text-rose-400' : remaining == null ? 'muted text-sm' : ''}`} title={remaining == null ? 'Time on this turn' : 'Time left'}>{timerText}</div>}
-        <button className="btn px-2 py-1.5" aria-label="Look up a word" title="Look up any word" onClick={() => setInspect({ words: [], idx: 0, entry: null })}>🔍</button>
-        <button className="btn px-2 py-1.5" aria-label="Word history" title="Word history" onClick={() => setModal({ type: 'history' })}>📜</button>
-        <button className="btn px-2 py-1.5" aria-label="Settings" onClick={() => setModal({ type: 'menu' })}>⋯</button>
+        {timerText && <div className={`tabular-nums ${remaining != null ? 'text-lg font-bold' : 'text-sm muted'} ${remaining != null && remaining < 10000 && !myTurn ? 'bad' : ''}`} title={remaining == null ? 'Time on this turn' : 'Time left'}>{timerText}</div>}
+        <div className="score text-3xl" aria-label={`Your score ${you?.score ?? 0}`}>{you?.score ?? 0}</div>
+        <button className="btn btn-icon hide-xxs" aria-label="Look up a word" title="Look up any word" onClick={() => setInspect({ words: [], idx: 0, entry: null })}><Icon name="search" /></button>
+        <button className="btn btn-icon hide-xs" disabled={!state.history.length} aria-label="Word history" title="Word history" onClick={() => setModal({ type: 'history' })}><Icon name="history" /></button>
+        <button className="btn btn-icon" aria-label="Settings" onClick={() => setModal({ type: 'menu' })}><Icon name="settings" /></button>
       </header>
-      {conn !== 'connected' && <div className="shrink-0 text-center text-xs py-1 bg-rose-700/80" role="status">Connection lost — reconnecting to your seat automatically…</div>}
-      {state.hold && !myTurn && <div className="shrink-0 text-center text-xs py-1 bg-amber-700/70" role="status">{cur?.name} lost connection — the timer is held for a moment</div>}
+      {conn !== 'connected' && <div className="shrink-0 text-center text-xs py-1 bg-red-800 text-white" role="status">Connection lost. Reconnecting to your seat…</div>}
+      {state.hold && !myTurn && <div className="shrink-0 text-center text-xs py-1 panel2" role="status">{cur?.name} lost connection, so their timer is on hold</div>}
+    </div>
+  );
+
+  // Panels and dialogs that the header can open: available in every phase, not just on the board.
+  const lookup = inspect && (
+    <WordPanel words={inspect.words} idx={inspect.idx} entry={inspect.entry}
+      onIdx={(idx) => setInspect((v) => v && { ...v, idx })} onClose={() => setInspect(null)} />
+  );
+  const dialogs = (
+    <>
+      {modal?.type === 'history' && (
+        <Modal onClose={() => setModal(null)} title={`Word history (${state.history.length})`}>
+          <div className="flex justify-end mb-2">{state.lastMove && state.phase !== 'ended' && <button className="btn px-3 py-1 text-sm" onClick={() => { setModal(null); centerOnLastMove(); }}>Show latest move</button>}</div>
+          <div className="max-h-[60vh] overflow-auto scroll-thin">
+            <HistoryList history={state.history} latestI={state.lastMove?.i} selectedI={inspect?.entry?.i} onSelect={(h) => { setModal(null); selectEntry(h); }} />
+          </div>
+        </Modal>
+      )}
+      {modal?.type === 'menu' && <MenuModal {...{ theme, setTheme, setModal, keepAwake, setKeepAwake, autoGlance, setAutoGlance, turnSound, setTurnSound, session, setConfirm }} />}
+      {confirm && <ConfirmDialog title={confirm.title} message={confirm.message} confirmLabel={confirm.label} danger={confirm.danger}
+        onCancel={() => setConfirm(null)} onConfirm={() => { const c = confirm; setConfirm(null); c.run(); }} />}
     </>
   );
 
+  if (botSeat) {
+    return (
+      <div className="h-dvh-lock table-top flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <div className="text-5xl accent"><Icon name="bot" /></div>
+        <div className="text-xl font-black">A bot is minding your seat</div>
+        <div className="muted max-w-xs">The host handed your tiles and score to a bot. Take the seat back whenever you are ready.</div>
+        <button className="btn btn-accent px-6 py-3 text-lg" onClick={() => { const s = storage.get(SESSION_KEY); if (s) join(s.roomCode, s.name); }}>Take my seat back</button>
+      </div>
+    );
+  }
+
   if (superseded) {
     return (
-      <div className="h-dvh-lock flex flex-col items-center justify-center gap-4 p-6 text-center">
-        <div className="text-5xl">📱</div>
+      <div className="h-dvh-lock table-top flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <div className="text-5xl accent"><Icon name="phone" /></div>
         <div className="text-xl font-black">Your seat is open on another device</div>
         <div className="muted max-w-xs">This device has been paused so two phones can't play the same seat. Use this device to take the seat back.</div>
         <button className="btn btn-accent px-6 py-3 text-lg" onClick={() => { const s = storage.get(SESSION_KEY); if (s) join(s.roomCode, s.name); }}>Use this device</button>
@@ -402,15 +470,16 @@ export default function PlayerView() {
 
   if (state.phase === 'lobby') {
     return (
-      <div className="h-dvh-lock flex flex-col">{header}
-        <div className="flex-1 flex flex-col items-center justify-center gap-4 p-6 text-center">
-          <div className="text-6xl">🎲</div>
-          <div className="text-2xl font-black">You're in, {you?.name}!</div>
-          <div className="muted">Waiting for the host to start the game…</div>
-          <div className="w-full max-w-xs space-y-1">{state.players.map((p) => <div key={p.id} className="panel2 rounded-lg px-3 py-2 text-left">{p.name}{p.isBot && ' 🤖'}</div>)}</div>
+      <div className="h-dvh-lock table-top flex flex-col">{header}
+        <div className="flex-1 min-h-0 relative flex flex-col items-center justify-center gap-4 p-6 text-center">
+          <div className="text-5xl"><TileWord word={state.roomCode} /></div>
+          <h1 className="text-3xl font-bold">You're in, {you?.name}</h1>
+          <div>The game starts when the host is ready.</div>
+          <div className="w-full max-w-xs rule text-lg">{state.players.map((p) => <div key={p.id} className="py-2 text-left flex justify-between">{p.name}{p.isBot && <Icon name="bot" />}</div>)}</div>
+          <button className="text-sm muted underline" onClick={() => setConfirm({ title: 'Leave this room?', message: 'Your seat is freed for someone else.', label: 'Leave', danger: true, run: leaveSeat })}>Leave room</button>
+          {lookup}
         </div>
-        {modal?.type === 'menu' && <MenuModal {...{ theme, setTheme, setModal, keepAwake, setKeepAwake, autoGlance, setAutoGlance, session, setConfirm }} />}
-        {confirm && <ConfirmDialog title={confirm.title} message={confirm.message} confirmLabel={confirm.label} danger={confirm.danger} onCancel={() => setConfirm(null)} onConfirm={() => { const c = confirm; setConfirm(null); c.run(); }} />}
+        {dialogs}
       </div>
     );
   }
@@ -420,50 +489,51 @@ export default function PlayerView() {
     const mine = d.results[me];
     const eligible = d.eligible.includes(me);
     return (
-      <div className="h-dvh-lock flex flex-col">{header}
-        <div className="flex-1 flex flex-col items-center justify-center gap-5 p-6 text-center">
-          <div className="text-xl font-bold">{d.message || 'Draw a tile to decide who goes first'}</div>
+      <div className="h-dvh-lock table-top flex flex-col">{header}
+        <div className="flex-1 min-h-0 relative flex flex-col items-center justify-center gap-5 p-6 text-center">
+          <h1 className="text-2xl font-bold">{d.message || 'Draw a tile to see who goes first'}</h1>
           {eligible && !mine ? (
-            <button className="text-[9rem] leading-none active:scale-90 transition pop" onClick={async () => { vibrate(30); const r = await emit('player:draw'); if (r.error) fail(r.error); }}>👜</button>
+            <button className="btn btn-accent rounded-3xl text-[6rem] w-44 h-44" aria-label="Draw a tile from the bag" onClick={async () => { vibrate(30); const r = await emit('player:draw'); if (r.error) fail(r.error); }}><Icon name="bag" /></button>
           ) : (
-            <div className="w-32 h-32 relative" style={{ containerType: 'size' }}>
-              {mine ? <div className="tile drop" style={{ fontSize: 72 }}><span className="l">{mine === '?' ? '␣' : mine}</span></div> : <div className="text-6xl">⏳</div>}
-            </div>
+            <div className="rtile w-32" style={{ fontSize: 80, opacity: mine ? 1 : 0.35 }}>{mine && <span className="l">{mine === '?' ? '' : mine}</span>}</div>
           )}
-          <div className="muted">{eligible && !mine ? 'Tap the bag!' : mine ? (mine === '?' ? 'A blank — beats everything!' : `You drew ${mine}`) : 'Watching the tie-break…'}</div>
+          <div className="muted">{eligible && !mine ? 'Tap the bag' : mine ? (mine === '?' ? 'A blank, which beats everything' : `You drew ${mine}`) : 'Watching the tie-break…'}</div>
+          {msg?.kind === 'bad' && <div className="bad text-sm">{msg.text}</div>}
+          {lookup}
         </div>
+        {dialogs}
       </div>
     );
   }
 
   if (state.phase === 'ended') {
-    return <div className="h-dvh-lock flex flex-col">{header}<div className="flex-1 min-h-0 overflow-auto"><AwardsModal end={state.end} compact youId={me} /></div></div>;
+    return <div className="h-dvh-lock table-top flex flex-col">{header}<div className="flex-1 min-h-0 relative"><div className="h-full overflow-auto"><AwardsModal end={state.end} compact youId={me} /></div>{lookup}</div>{dialogs}</div>;
   }
 
   const challengeOpen = state.phase === 'challenge' && state.pending;
   const canChallenge = challengeOpen && state.pending.playerId !== me && !state.pending.accepted.includes(me);
   const challengeLeft = challengeOpen ? Math.max(0, Math.ceil((state.pending.endsAt - now) / 1000)) : 0;
   const opponentsHold = state.unseen ? (() => { const u = [...state.unseen]; for (const t of rack) { const i = u.indexOf(t.letter); if (i >= 0) u.splice(i, 1); } return u; })() : null;
-  const blurred = hidden && !peek;
+  const blurred = hidden;
 
   return (
-    <div className="h-dvh-lock flex flex-col">
+    <div className="h-dvh-lock table-top player-shell">
       {header}
 
       {/* board / glance */}
-      <div className="flex-1 min-h-0 relative">
+      <div className="ps-board flex-1 min-h-0 relative">
         {glance ? (
           <div className="h-full flex flex-col justify-center gap-4 p-3">
             <div className="grid grid-cols-2 gap-2">
               {state.players.map((p) => (
-                <div key={p.id} className={`panel2 rounded-xl px-3 py-2 flex justify-between ${p.id === state.currentPlayerId ? 'glow' : ''}`}>
-                  <span className="truncate">{p.name}</span><b>{p.score}</b>
+                <div key={p.id} className={`p-row justify-between ${p.id === state.currentPlayerId ? 'on' : ''}`}>
+                  <span className="truncate font-semibold">{p.name}</span><b className="score text-2xl">{p.score}</b>
                 </div>
               ))}
             </div>
-            {state.lastMove && <button className="text-center muted" onClick={centerOnLastMove}>Last: <b className="text-white">{state.lastMove.word}</b> +{state.lastMove.score} · tap to view</button>}
+            {state.lastMove && <button className="text-center muted" onClick={centerOnLastMove}>Last word: <b style={{ color: 'var(--text)' }}>{state.lastMove.word}</b> for {state.lastMove.score}. Tap to see it.</button>}
             <TileRack tiles={orderedRack} usedIds={usedIds} big blurred={blurred} onTap={onRackTap} onReorder={setOrder} />
-            <div className="text-center text-xs muted">Drag tiles to rearrange · tap 🗺 Board to place</div>
+            <div className="text-center text-xs muted">Drag tiles to rearrange them while you wait</div>
           </div>
         ) : (
           <div className="h-full p-1.5 flex flex-col">
@@ -471,95 +541,77 @@ export default function PlayerView() {
               <InteractiveBoardViewport ref={vp} board={board} pending={pendingMap} cursor={cursor} lastMove={state.lastMove}
                 tentativeCells={state.pending?.cells} selectedWordCells={selectedCells} resetKey={resetKey}
                 onCellClick={onCellClick} onTileClick={inspectTile} onDraftDrop={onDraftDrop} animate />
-              {state.settings.livePreview && preview?.ok && pending.length > 0 && (
-                <button className="score-pill" onClick={() => setModal({ type: 'score' })} aria-label="Show score breakdown">
-                  {preview.words[0]?.word}{preview.words.length > 1 ? ` +${preview.words.length - 1}` : ''} · <b>+{preview.score}</b>{preview.bingo ? ' 🎉' : ''}
-                </button>
-              )}
               {picker && <BlankPicker picker={picker} onPick={chooseBlank} onClose={() => setPicker(null)}
                 onRecall={picker.edit ? () => { const e = picker.edit; setPicker(null); setPending((prev) => prev.filter((p) => !(p.r === e.r && p.c === e.c))); } : null} />}
             </div>
           </div>
         )}
 
-        {inspect && (
-          <WordPanel words={inspect.words} idx={inspect.idx} entry={inspect.entry}
-            onIdx={(idx) => setInspect((v) => v && { ...v, idx })} onClose={() => setInspect(null)} />
-        )}
+        {lookup}
 
         {challengeOpen && (
-          <div className="absolute inset-x-2 top-2 panel rounded-2xl p-3 glow pop z-10">
+          <div className="absolute inset-x-2 top-2 panel rounded-xl p-4 shadow-2xl pop z-10">
             <div className="text-sm muted">{state.players.find((p) => p.id === state.pending.playerId)?.name} played</div>
             <div className="text-xl font-black">{state.pending.words.map((w) => w.word).join(' · ')} <span className="accent">{state.pending.score}</span></div>
             {canChallenge ? (
               <div className="grid grid-cols-2 gap-2 mt-2">
-                <button className="btn btn-danger py-3 text-lg" onClick={async () => { const r = await emit('player:challenge'); if (r.error) fail(r.error); }}>⚖️ CHALLENGE ({challengeLeft})</button>
+                <button className="btn btn-danger py-3 text-lg" onClick={async () => { const r = await emit('player:challenge'); if (r.error) fail(r.error); }}>Challenge ({challengeLeft})</button>
                 <button className="btn py-3" onClick={() => emit('player:accept')}>Accept</button>
               </div>
-            ) : <div className="text-sm muted mt-1">{state.pending.playerId === me ? 'Waiting for opponents to challenge' : 'Accepted'} · {challengeLeft}s</div>}
+            ) : <div className="text-sm muted mt-1">{state.pending.playerId === me ? 'Waiting to see if anyone challenges' : 'You accepted this play'}: {challengeLeft}s</div>}
           </div>
         )}
-        {state.paused && <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-3xl font-black">⏸ Paused</div>}
+        {state.paused && <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-3xl font-bold display gap-3"><Icon name="pause" /> Paused</div>}
       </div>
 
       {/* status line */}
-      <div className="h-7 px-3 flex items-center justify-center text-sm shrink-0">
-        {msg ? <span className={msg.kind === 'bad' ? 'text-rose-300' : msg.kind === 'good' ? 'text-emerald-300' : ''}>{msg.text}</span>
-          : opponentsHold ? <span className="muted truncate">Opponents hold: <b className="font-mono text-white">{opponentsHold.map((l) => (l === '?' ? '_' : l)).join(' ')}</b></span>
-          : state.settings.livePreview && preview ? (preview.ok ? <button onClick={() => setModal({ type: 'score' })} aria-label="Show score breakdown">{preview.words.map((w) => w.word).join(', ')} → <b className="accent">{preview.score}</b>{preview.bingo && ' BINGO!'} <span className="muted text-xs underline">details</span></button> : <span className="muted">{preview.error}</span>)
-          : you?.skipNext ? <span className="text-rose-300">You lose your next turn (failed challenge)</span> : null}
+      <div className="ps-status min-h-7 px-3 flex items-center justify-center text-sm shrink-0">
+        {msg ? <span className={msg.kind === 'bad' ? 'bad' : msg.kind === 'good' ? 'good' : ''}>{msg.text}</span>
+          : opponentsHold ? <span className="muted truncate">Opponents hold: <b className="font-mono ">{opponentsHold.map((l) => (l === '?' ? '_' : l)).join(' ')}</b></span>
+          : state.settings.livePreview && preview ? (preview.ok ? <button onClick={() => setModal({ type: 'score' })} aria-label="Show score breakdown">{preview.words.map((w, i) => <React.Fragment key={i}>{i > 0 && ', '}<span className={checked ? (checked.invalid.includes(w.word) ? 'bad' : 'good') : ''}>{w.word}{checked && (checked.invalid.includes(w.word) ? ' ✗' : ' ✓')}</span></React.Fragment>)} → <b className="accent">{preview.score}</b>{preview.bingo && ' with the 50-point bonus'} <span className="muted text-xs underline">details</span></button> : <span className="muted">{preview.error}</span>)
+          : you?.skipNext ? <span className="bad">You lose your next turn (failed challenge)</span> : null}
       </div>
 
       {/* rack */}
       {!glance && (
-        <div className={`shrink-0 pb-1 ${shake ? 'shake' : ''}`}>
+        <div className={`ps-rack shrink-0 pb-1 ${shake ? 'shake' : ''}`}>
+          {blurred && <button className="rack-cover btn" onClick={() => setHidden(false)}><Icon name="show" /> Show my tiles</button>}
           <TileRack tiles={orderedRack} usedIds={usedIds} blurred={blurred} onTap={onRackTap} onReorder={setOrder} onDropOutside={onRackDrop} onDragMove={onRackDragMove} />
         </div>
       )}
 
       {/* actions: one row */}
-      <div className="shrink-0 flex gap-1.5 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] text-sm">
-        <button className="btn" onClick={shuffleRack} aria-label="Shuffle rack">🔀<span className="hide-xs"> Shuffle</span></button>
-        <button className="btn" disabled={!pending.length} onClick={undoLast}>↶<span className="hide-xs"> Undo</span></button>
-        <button className="btn" disabled={!pending.length} onClick={recallAll}>↩<span className="hide-xs"> Recall</span></button>
-        <button className="btn" onClick={() => setModal({ type: 'more' })} aria-label="More actions">⋯ More</button>
-        <button className="btn btn-accent font-black flex-1" disabled={!myTurn || !pending.length} onClick={submit}>
-          ✔ Play{preview?.ok && pending.length ? ` (+${preview.score})` : ''}
+      <div className="ps-actions shrink-0 flex gap-1.5 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] text-sm">
+        <button className="btn" onClick={shuffleRack} aria-label="Shuffle rack"><Icon name="shuffle" /><span className="hide-xs"> Shuffle</span></button>
+        <button className="btn" disabled={!pending.length} onClick={undoLast} aria-label="Undo last tile"><Icon name="undo" /><span className="hide-xs"> Undo</span></button>
+        <button className="btn" disabled={!pending.length} onClick={recallAll} aria-label="Recall all tiles"><Icon name="recall" /><span className="hide-xs"> Recall</span></button>
+        <button className="btn" onClick={() => setModal({ type: 'more' })} aria-label="More actions"><Icon name="more" /> More</button>
+        <button className="btn btn-accent flex-1 text-lg" disabled={!myTurn || !pending.length || sending} onClick={submit}>
+          {sending ? 'Playing…' : 'Play'}{!sending && state.settings.livePreview && preview?.ok && pending.length ? ` for ${preview.score}` : ''}
         </button>
       </div>
-      {hidden && <div className="text-center text-[10px] muted -mt-1 pb-1">Rack hidden · hold 👁 to peek · double-tap to unhide</div>}
-
-      {modal?.type === 'history' && (
-        <Modal onClose={() => setModal(null)} title={`Word history (${state.history.length})`}>
-          <div className="flex justify-end mb-2">{state.lastMove && <button className="btn px-3 py-1 text-sm" onClick={() => { setModal(null); centerOnLastMove(); }}>⏭ Latest move</button>}</div>
-          <div className="max-h-[60vh] overflow-auto scroll-thin">
-            <HistoryList history={state.history} latestI={state.lastMove?.i} selectedI={inspect?.entry?.i} onSelect={(h) => { setModal(null); selectEntry(h); }} />
-          </div>
-        </Modal>
-      )}
+      {dialogs}
       {modal?.type === 'score' && preview?.ok && (
         <Modal onClose={() => setModal(null)} title="Score breakdown">
           <ScoreBreakdown words={preview.words} bingoBonus={preview.bingo ? 50 : 0} total={preview.score} />
         </Modal>
       )}
-      {confirm && <ConfirmDialog title={confirm.title} message={confirm.message} confirmLabel={confirm.label} danger={confirm.danger}
-        onCancel={() => setConfirm(null)} onConfirm={() => { const c = confirm; setConfirm(null); c.run(); }} />}
       {modal?.type === 'more' && (
         <Modal onClose={() => setModal(null)} title="More">
           <div className="grid grid-cols-2 gap-2">
-            <button className="btn" onClick={() => { setModal(null); sortRack(); }}>{sortMode === 'az' ? 'A–Z' : '123'} Sort rack</button>
-            {hidden ? <button className="btn" onClick={() => { setHidden(false); setModal(null); }}>👁 Show rack</button>
-              : <button className="btn" onClick={() => { setHidden(true); setModal(null); }}>🙈 Hide rack</button>}
-            <button className="btn" disabled={!myTurn || state.bagCount < 7} onClick={() => { setSwapSel(new Set()); setModal({ type: 'swap' }); }}>⇄ Exchange</button>
-            <button className="btn" disabled={!myTurn} onClick={() => { setModal(null); pass(); }}>⏭ Pass</button>
-            <button className="btn" onClick={() => { setGlance(!glance); setModal(null); }}>{glance ? '🗺 Board' : '✋ Rack view'}</button>
-            <button className="btn" onClick={() => setModal({ type: 'history' })}>📜 History</button>
-            <button className="btn" disabled={state.settings.tileInfo === 'hidden'} onClick={() => setModal({ type: 'tiles' })}>🎒 Tiles ({state.bagCount})</button>
-            <button className="btn" onClick={() => setModal({ type: 'menu' })}>⚙ Settings</button>
+            <button className="btn" onClick={() => { setModal(null); sortRack(); }}><Icon name="sort" />Sort {sortMode === 'az' ? 'A to Z' : 'by value'}</button>
+            {hidden ? <button className="btn" onClick={() => { setHidden(false); setModal(null); }}><Icon name="show" />Show tiles</button>
+              : <button className="btn" onClick={() => { setHidden(true); setModal(null); }}><Icon name="hide" />Hide tiles</button>}
+            <button className="btn" disabled={!myTurn || !state.canExchange} onClick={() => { setSwapSel(new Set()); setModal({ type: 'swap' }); }}><Icon name="swap" />Exchange</button>
+            <button className="btn" disabled={!myTurn} onClick={() => { setModal(null); pass(); }}><Icon name="skip" />Pass</button>
+            <button className="btn" onClick={() => { setGlance(!glance); setModal(null); }}>{glance ? <><Icon name="board" />Show board</> : <><Icon name="hand" />Big rack</>}</button>
+            <button className="btn" onClick={() => setModal({ type: 'history' })}><Icon name="history" />History</button>
+            <button className="btn" disabled={state.settings.tileInfo === 'hidden'} onClick={() => setModal({ type: 'tiles' })}><Icon name="bag" />Tiles left{state.bagCount != null && ` (${state.bagCount})`}</button>
+            <button className="btn" onClick={() => { setModal(null); setInspect({ words: [], idx: 0, entry: null }); }}><Icon name="search" />Look up a word</button>
           </div>
         </Modal>
       )}
-      {modal?.type === 'tiles' && <Modal onClose={() => setModal(null)} title={`Bag: ${state.bagCount} tiles`}><TileTracker state={state} rack={rack} /></Modal>}
+      {modal?.type === 'tiles' && <Modal onClose={() => setModal(null)} title="Tiles not yet played"><TileTracker state={state} rack={rack} /></Modal>}
       {modal?.type === 'swap' && (
         <Modal onClose={() => setModal(null)} title="Exchange tiles (uses your turn)">
           <TileRack tiles={orderedRack} big selected={swapSel} onSelect={(t) => setSwapSel((s) => { const n = new Set(s); n.has(t.id) ? n.delete(t.id) : n.add(t.id); return n; })} />
@@ -569,40 +621,49 @@ export default function PlayerView() {
           </div>
         </Modal>
       )}
-      {modal?.type === 'menu' && <MenuModal {...{ setModal, keepAwake, setKeepAwake, autoGlance, setAutoGlance, session, setConfirm }} />}
     </div>
   );
+}
+
+/** Forget the saved seat and tell the server, so the lobby does not keep a ghost player. */
+async function leaveSeat() {
+  await emit('player:leave');
+  storage.del(SESSION_KEY); storage.del(PENDING_KEY);
+  window.location.href = '/join';
 }
 
 function Modal({ title, children, onClose }) {
   return (
     <div className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center" onClick={onClose}>
-      <div className="panel w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-4 pb-[max(1rem,env(safe-area-inset-bottom))]" onClick={(e) => e.stopPropagation()}>
-        <div className="flex justify-between items-center mb-3"><h3 className="font-bold text-lg">{title}</h3><button className="btn py-1" onClick={onClose}>✕</button></div>
+      <div className="panel w-full sm:max-w-md max-h-full overflow-y-auto rounded-t-2xl sm:rounded-2xl p-5 pb-[max(1rem,env(safe-area-inset-bottom))]" onClick={(e) => e.stopPropagation()}>
+        <div className="flex justify-between items-center mb-3"><h3 className="font-bold text-xl">{title}</h3><button className="btn btn-icon" aria-label="Close" onClick={onClose}><Icon name="x" /></button></div>
         {children}
       </div>
     </div>
   );
 }
 
-function MenuModal({ theme, setTheme, setModal, keepAwake, setKeepAwake, autoGlance, setAutoGlance, session, setConfirm }) {
+function MenuModal({ theme, setTheme, setModal, keepAwake, setKeepAwake, autoGlance, setAutoGlance, turnSound, setTurnSound, session, setConfirm }) {
   const secure = window.isSecureContext && 'wakeLock' in navigator;
   return (
     <Modal title="Settings" onClose={() => setModal(null)}>
       <label className="flex justify-between items-center py-2">
-        <span>Keep screen awake<span className="block text-xs muted">{secure ? 'Uses the Wake Lock API' : 'Plain-HTTP fallback: silent looping video'}</span></span>
+        <span>Keep screen awake<span className="block text-xs muted">{secure ? 'While this page is open' : 'Plays a silent video, because this page is not on HTTPS'}</span></span>
         <input type="checkbox" className="w-6 h-6 accent-amber-400" checked={keepAwake} onChange={(e) => { setKeepAwake(e.target.checked); storage.set('scrabble.keepAwake', e.target.checked); }} />
       </label>
       <label className="flex justify-between items-center py-2">
         <span>Big rack when it's not my turn</span>
         <input type="checkbox" className="w-6 h-6 accent-amber-400" checked={autoGlance} onChange={(e) => { setAutoGlance(e.target.checked); storage.set('scrabble.autoGlance', e.target.checked); }} />
       </label>
+      <label className="flex justify-between items-center py-2">
+        <span>Chime when it's my turn</span>
+        <input type="checkbox" className="w-6 h-6 accent-amber-400" checked={turnSound} onChange={(e) => { setTurnSound(e.target.checked); storage.set('scrabble.turnSound', e.target.checked); if (e.target.checked) { AudioEngine.unlock(); AudioEngine.chime(); } }} />
+      </label>
       <div className="py-2"><div className="mb-1">Theme</div>
         <div className="flex gap-1.5 flex-wrap">{THEMES.map(([id, l]) => <button key={id} className={`btn text-xs py-1 ${theme === id ? 'btn-accent' : ''}`} onClick={() => setTheme(id)}>{l}</button>)}</div></div>
-      <div className="text-xs muted mt-2">Room {session?.roomCode} · your seat is saved on this phone, so refreshing or locking the screen reconnects you automatically.</div>
-      <button className="btn w-full mt-4 text-rose-300" onClick={() => { setModal(null); setConfirm?.({ title: 'Forget this seat?', message: 'You will need to rejoin with your name, and the host may need to hand your old seat to a bot.', label: 'Forget seat', danger: true, run: () => { storage.del('scrabble.session'); window.location.href = '/join'; } }); }}>Forget this seat</button>
+      <div className="text-sm muted mt-2">You're in room {session?.roomCode}. Your seat is saved on this phone, so refreshing or locking the screen won't lose it.</div>
+      <button className="btn w-full mt-4 bad" onClick={() => { setModal(null); setConfirm?.({ title: 'Forget this seat?', message: 'You will need to rejoin with your name, and the host may need to hand your old seat to a bot.', label: 'Forget seat', danger: true, run: leaveSeat }); }}>Forget this seat</button>
     </Modal>
   );
 }
 
-export { LETTER_VALUES };

@@ -64,7 +64,7 @@ public class MainActivity extends Activity {
         col.setPadding(dp(24), dp(32), dp(24), dp(32));
         scroll.addView(col);
 
-        TextView title = text("SCRABBLE LAN", 34, Color.WHITE, true);
+        TextView title = text("SCRABBLE", 34, Color.WHITE, true);
         col.addView(title);
         TextView sub = text("Laptop runs the board · phones are the racks", 14, MUTED, false);
         sub.setPadding(0, dp(4), 0, dp(28));
@@ -166,7 +166,7 @@ public class MainActivity extends Activity {
                 && u.getHost() != null
                 && (path.startsWith("/join") || path.startsWith("/play") || path.startsWith("/spectate") || path.startsWith("/host"));
         if (!ok) {
-            toast("That QR code isn't a Scrabble LAN code.");
+            toast("That QR code isn't a Scrabble code.");
             return;
         }
         // Remember for manual entry / TV

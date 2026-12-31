@@ -170,8 +170,67 @@ export class FlatDictionary {
 }
 
 /**
- * Lightweight sorted-list dictionary for host-imported custom dictionaries in Durable Object SQLite.
- * Supports O(log N) validation and prefix suggestions with zero DAWG build cost.
+ * Build the flat DAWG straight from a sorted, de-duplicated A–Z word list (Daciuk's incremental algorithm: only minimized
+ * nodes are kept, so ~280k words fit comfortably in a Durable Object). -> Uint32Array
+ */
+export function buildFlatDawg(words) {
+  const make = () => ({ e: false, k: [], n: [], off: 0 });
+  const root = make();
+  const register = new Map();
+  let nextId = 1;
+  const path = [root]; // nodes along the previous word
+  let prev = '';
+  const freeze = (depth) => {
+    for (let i = path.length - 1; i > depth; i--) {
+      const node = path[i];
+      let sig = node.e ? '1' : '0';
+      for (let j = 0; j < node.k.length; j++) sig += `|${node.k[j]},${node.n[j].id}`;
+      const same = register.get(sig);
+      if (same) path[i - 1].n[path[i - 1].n.length - 1] = same;
+      else { node.id = nextId++; register.set(sig, node); }
+    }
+    path.length = depth + 1;
+  };
+  for (const w of words) {
+    let p = 0;
+    while (p < w.length && p < prev.length && w[p] === prev[p]) p++;
+    freeze(p);
+    for (let i = p; i < w.length; i++) {
+      const node = make();
+      path[i].k.push(w.charCodeAt(i) - 65);
+      path[i].n.push(node);
+      path.push(node);
+    }
+    path[w.length].e = true;
+    prev = w;
+  }
+  freeze(0);
+
+  const nodes = [root, ...register.values()];
+  let cursor = 4;
+  for (const n of nodes) { n.off = cursor; cursor += 1 + n.k.length; }
+  const u32 = new Uint32Array(cursor);
+  u32.set([DAWG_MAGIC, DAWG_VERSION, words.length, root.off]);
+  for (const n of nodes) {
+    u32[n.off] = (n.e ? 0x80000000 : 0) | n.k.length;
+    for (let i = 0; i < n.k.length; i++) u32[n.off + 1 + i] = (n.k[i] << 27) | n.n[i].off;
+  }
+  return u32;
+}
+
+/** Group definitions by the word's first two letters, so a lookup only ever loads one small shard. */
+export function shardDefs(defs) {
+  const out = new Map();
+  for (const [w, d] of Object.entries(defs)) {
+    const k = w.slice(0, 2);
+    if (!out.has(k)) out.set(k, {});
+    out.get(k)[w] = d;
+  }
+  return out;
+}
+
+/**
+ * Lightweight sorted-list dictionary used as the empty fallback when no dictionary could be loaded.
  */
 export class SortedDictionary {
   constructor(sortedWords, { definitions = {}, houseWords = null, lexiconId = null } = {}) {

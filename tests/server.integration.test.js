@@ -27,7 +27,7 @@ before(async () => {
   proc = spawn(process.execPath, ['server/index.js'], { cwd: ROOT, env: { ...process.env, PORT: String(PORT), BIND: '127.0.0.1', SAVE_FILE: path.join(tmp, 'save.json') } });
   await new Promise((res, rej) => {
     const t = setTimeout(() => rej(new Error('server did not start')), 20000);
-    proc.stdout.on('data', (d) => { if (String(d).includes('SCRABBLE LAN is running')) { clearTimeout(t); res(); } });
+    proc.stdout.on('data', (d) => { if (String(d).includes('SCRABBLE is running')) { clearTimeout(t); res(); } });
     proc.on('exit', (c) => rej(new Error(`server exited ${c}`)));
   });
 });
